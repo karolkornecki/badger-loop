@@ -87,6 +87,19 @@ The controller normalizes harness output and records independently collected fac
 
 ## Getting started
 
+### Set up the development environment
+
+From the repository root, use [uv](https://docs.astral.sh/uv/) with Python 3.11 or newer.
+
+```bash
+uv sync --locked
+uv run --locked badgerloop --help
+uv run --locked pytest
+uv run --locked ruff check .
+```
+
+The CLI currently displays help. The planned workflow commands are listed below.
+
 ### Run the reference prototype tests
 
 The existing prototype requires Python 3.11+ and Git on a POSIX-compatible system. Run this command from the reference prototype directory.
@@ -99,7 +112,7 @@ These tests exercise state transitions, review limits, recovery, Git snapshots, 
 
 ### Planned production CLI
 
-The following commands describe the intended BadgerLoop interface. They are **not implemented yet**.
+The following commands describe the planned BadgerLoop workflow.
 
 ```bash
 badgerloop doctor --config badgerloop.yaml
