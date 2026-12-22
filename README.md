@@ -145,7 +145,7 @@ BadgerLoop will write the test, verify RED, implement GREEN, perform the dedicat
 
 ## Project status and roadmap
 
-The [technical specification](docs/README.md) and [implementation backlog](docs/backlog/README.md) describe the plan, with **36 tasks and 181 test scenarios**.
+The [technical specification](docs/README.md) and [GitHub backlog index](docs/backlog/README.md) describe the plan, with **36 tasks and 181 test scenarios**.
 
 | Milestone | Scope | Status |
 |---|---|---|
