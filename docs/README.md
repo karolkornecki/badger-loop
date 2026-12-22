@@ -2,7 +2,7 @@
 
 BadgerLoop automates one TDD cycle for one behavior in a Git repository. The user supplies a task, expected behavior, and allowed scope. A successful run produces an isolated working copy, a patch, and a report for human review.
 
-Start with the architecture and workflow, then review the example task in the CLI guide. The backlog contains **36 tasks and 181 test scenarios**. Each scenario is a starting point for one RED → GREEN → REFACTOR cycle. Begin with [RL-01](backlog/foundations.md#rl01) and follow the listed dependencies.
+Start with the architecture and workflow, then review the example task in the CLI guide. The backlog contains **36 tasks and 181 test scenarios**. Each scenario is a starting point for one RED → GREEN → REFACTOR cycle. Begin with [RL-01](https://github.com/karolkornecki/badger-loop/issues/1) and follow the listed dependencies.
 
 | Topic | What it covers |
 |---|---|
@@ -13,5 +13,5 @@ Start with the architecture and workflow, then review the example task in the CL
 | [Agent integration and review](agents-and-review.md) | Harnesses, skills, reviewer roles, and dispute resolution |
 | [Performance and budgets](performance.md) | Usage accounting, token limits, context selection, and benchmarking |
 | [Development and testing](testing.md) | End-to-end example, test levels, and TDD procedure |
-| [Implementation backlog](backlog/README.md) | Tasks, dependency links, acceptance criteria, and scenarios |
+| [Implementation backlog](backlog/README.md) | GitHub issue index with priorities and scenario counts |
 | [Release and acceptance](release.md) | Milestones, traceability, handoff, and technical references |
