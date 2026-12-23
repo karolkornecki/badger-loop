@@ -190,6 +190,11 @@ class RunCounts(_ProtocolModel):
     sessions: NonNegativeInt = 0
 
 
+class ReviewLimits(_ProtocolModel):
+    astra: ReviewRound = 3
+    opus: ReviewRound = 3
+
+
 class RunUsage(_ProtocolModel):
     total_tokens: NonNegativeInt | None
     complete: bool
@@ -210,6 +215,7 @@ class RunState(_ProtocolModel):
     trees: dict[str, GitObjectId | None] = Field(default_factory=dict)
     test_id: Description | None = None
     counts: RunCounts = Field(default_factory=RunCounts)
+    review_limits: ReviewLimits = Field(default_factory=ReviewLimits)
     findings: dict[str, RecordedFinding] = Field(default_factory=dict)
     approval: Approval | None = None
     history: list[UUID] = Field(default_factory=list)
@@ -230,6 +236,14 @@ class RunState(_ProtocolModel):
         if isinstance(decoded, dict) and "schema_version" not in decoded:
             raise ValueError("schema_version is required in persisted run state")
         return cls.model_validate_json(data)
+
+
+class PreflightReceipt(_ProtocolModel):
+    run_id: UUID
+    ok: bool
+    base_commit: GitObjectId | None = None
+    tree: GitObjectId | None = None
+    review_limits: ReviewLimits = Field(default_factory=ReviewLimits)
 
 
 class _StepHeader(_ProtocolModel):
@@ -281,6 +295,7 @@ class RedFacts(Facts):
     removed_ids: list[Description]
     expected_failure: bool
     evidence_refs: list[RelativePath]
+    passed: bool = False
 
 
 class CheckFacts(Facts):
@@ -364,3 +379,13 @@ class Failure(_ProtocolModel):
     log_ref: RelativePath
     process_terminated: bool
     effects_known: bool
+
+
+class StepFailure(_StepHeader):
+    failure: Failure
+
+    @model_validator(mode="after")
+    def _check_failure_phase(self) -> Self:
+        if self.failure.phase != self.phase:
+            raise ValueError("failure phase must match the step phase")
+        return self
