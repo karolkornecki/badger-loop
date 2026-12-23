@@ -14,6 +14,7 @@ from typing import Literal
 from uuid import uuid4
 
 from badgerloop.config import Config
+from badgerloop.workspace._git import GitError, run_git
 
 
 class PreflightError(RuntimeError):
@@ -170,32 +171,9 @@ def isolated_workspace(
 
 def _git(directory: Path, *args: str) -> bytes:
     try:
-        result = subprocess.run(
-            [
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-C",
-                directory,
-                *args,
-            ],
-            env={
-                "PATH": os.defpath,
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_ALLOW_PROTOCOL": "file",
-                "LC_ALL": "C",
-            },
-            capture_output=True,
-            check=True,
-            timeout=60,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise PreflightError(f"Git {args[0]} failed for {directory}") from error
-    return result.stdout
+        return run_git(directory, *args)
+    except GitError as error:
+        raise PreflightError(str(error)) from error
 
 
 def _local_image(config: Config, profile: IsolationProfile) -> str:
