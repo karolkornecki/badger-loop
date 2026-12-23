@@ -1,0 +1,9 @@
+id: email-empty
+goal: "Add one test for rejecting an empty email address and implement the behavior using TDD."
+acceptance: "is_valid_email('') returns False. The existing behavior for a@b.pl stays the same."
+test_paths: [tests/test_email.py]
+production_paths: [src/email_check.py]
+expected_red:
+  kind: AssertionError
+  message_contains: "assert True is False"
+  phase: call
