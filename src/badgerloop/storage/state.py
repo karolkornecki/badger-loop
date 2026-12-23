@@ -10,7 +10,8 @@ from tempfile import NamedTemporaryFile
 from typing import Self
 from uuid import UUID, uuid4
 
-from badgerloop.domain.models import RunState
+from badgerloop.domain.models import RunState, StepRequest
+from badgerloop.storage.receipts import PreparedStep, apply_result, read_result, reserve
 
 
 class BusyError(RuntimeError):
@@ -77,6 +78,42 @@ class _LockedWriter:
         self._store = store
         self._active = True
 
+    def prepare(self, request: StepRequest) -> PreparedStep:
+        """Authorize a start only for a newly published reservation.
+
+        A pending step takes precedence over the proposed request. Keep the
+        writer locked through execution and consumption.
+        """
+        self._ensure_locked()
+        state = self._store.load()
+        if state.pending is not None:
+            step_dir = self._store.run_dir / "steps" / str(state.pending)
+            return PreparedStep(step_dir=step_dir, may_start=False)
+        serialized = request.to_json() + "\n"
+        request = StepRequest.from_json(serialized)
+        frozen = serialized.encode("utf-8")
+        reserved = reserve(state, request, frozen)
+        step_dir = self.create_step(request.step_id)
+        _publish_file(step_dir / "request.json", frozen)
+        self.save(reserved)
+        return PreparedStep(step_dir=step_dir, may_start=True)
+
+    def consume(self, result_path: Path, *, current_tree: str) -> RunState:
+        """Apply a verified result against the controller's observed tree."""
+        self._ensure_locked()
+        state = self._store.load()
+        steps = self._store.run_dir / "steps"
+        result = read_result(steps, result_path)
+        if result.run_id != state.run_id:
+            raise ValueError("result run_id does not match the run")
+        if result.step_id in state.history:
+            return state
+        if result.step_id != state.pending:
+            raise ValueError("result does not match the pending step")
+        return self.save(
+            apply_result(state, result, steps / str(result.step_id), current_tree)
+        )
+
     def save(self, state: RunState) -> RunState:
         """Publish the next revision of the state currently held by the writer."""
         self._ensure_locked()
@@ -107,17 +144,21 @@ class _LockedWriter:
 
 
 def _publish_state(run_dir: Path, state: RunState) -> None:
+    _publish_file(run_dir / "state.json", (state.to_json() + "\n").encode("utf-8"))
+
+
+def _publish_file(path: Path, data: bytes) -> None:
     with NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=run_dir, prefix=".state-", delete=False
+        dir=path.parent, prefix=f".{path.stem}-", delete=False
     ) as stream:
         temporary = Path(stream.name)
         try:
-            stream.write(state.to_json() + "\n")
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
             stream.close()
-            os.replace(temporary, run_dir / "state.json")
-            _sync_directory(run_dir)
+            os.replace(temporary, path)
+            _sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
 
