@@ -1,0 +1,43 @@
+version: 4
+repo: ./example-project
+runs_dir: ./var/badger-loop/runs
+workspace_dir: ./var/badger-loop/workspaces
+isolation_profile: linux-isolated
+models:
+  sol: {harness: codex, id_env: SOL_MODEL}
+  astra: {harness: codex, id_env: ASTRA_MODEL}
+  opus: {harness: opencode, id_env: OPUS_MODEL, agent: badgerloop-reviewer}
+review:
+  astra_limit: 3
+  opus_limit: 3
+  astra_delta: false
+  opus_require_full: true
+  reuse_sessions: false
+refactor:
+  mandatory_skills: [badgerloop-preserve-behavior]
+  optional_skills:
+    - {name: badgerloop-simplify, when: production_changed}
+validation:
+  profile: pytest
+  suite: [python3, -m, pytest, -q]
+  checks:
+    - [python3, -m, ruff, check, .]
+  parallel: false
+budget:
+  max_sessions: 13
+  soft_tokens: 120000
+  hard_tokens: 200000
+  opus_reserve: 25000
+  unknown_usage: stop
+  step_seconds: 900
+  run_seconds: 1800
+  output_bytes_per_stream: 8388608
+  target_tokens:
+    RED: 10000
+    GREEN: 15000
+    REFACTOR: 18000
+    ASTRA: 20000
+    ASTRA_FIX: 12000
+    OPUS: 25000
+    OPUS_FIX: 12000
+retention_days: 14
