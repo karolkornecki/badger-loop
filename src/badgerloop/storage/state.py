@@ -3,7 +3,7 @@
 import errno
 import fcntl
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -11,7 +11,8 @@ from typing import Self
 from uuid import UUID, uuid4
 
 from badgerloop.domain.models import RunState, StepRequest
-from badgerloop.storage.receipts import PreparedStep, apply_result, read_result, reserve
+from badgerloop.storage.receipts import PreparedStep, consume_result, reserve
+from badgerloop.storage.recovery import render_views, resume_state
 
 
 class BusyError(RuntimeError):
@@ -103,16 +104,45 @@ class _LockedWriter:
         self._ensure_locked()
         state = self._store.load()
         steps = self._store.run_dir / "steps"
-        result = read_result(steps, result_path)
-        if result.run_id != state.run_id:
-            raise ValueError("result run_id does not match the run")
-        if result.step_id in state.history:
-            return state
-        if result.step_id != state.pending:
-            raise ValueError("result does not match the pending step")
-        return self.save(
-            apply_result(state, result, steps / str(result.step_id), current_tree)
+        updated = consume_result(state, steps, result_path, current_tree)
+        return state if updated is state else self.save(updated)
+
+    def resume(
+        self,
+        *,
+        current_tree: str | None,
+        previous_process_stopped: bool,
+        config_digest: str | None = None,
+        task_digest: str | None = None,
+        instructions_digest: str | None = None,
+        skills_digest: str | None = None,
+        cli_versions: Mapping[str, str] | None = None,
+    ) -> RunState:
+        """Check or apply persisted work while holding the run lock."""
+        self._ensure_locked()
+        state = self._store.load()
+        updated = resume_state(
+            state,
+            self._store.run_dir / "steps",
+            current_tree=current_tree,
+            previous_process_stopped=previous_process_stopped,
+            current_inputs={
+                "config_digest": config_digest,
+                "task_digest": task_digest,
+                "instructions_digest": instructions_digest,
+                "skills_digest": skills_digest,
+                "cli_versions": cli_versions or {},
+            },
         )
+        return state if updated is state else self.save(updated)
+
+    def regenerate_views(self) -> None:
+        """Rebuild the history and metrics files without publishing new run state."""
+        self._ensure_locked()
+        run_dir = self._store.run_dir
+        history, metrics = render_views(self._store.load(), run_dir / "steps")
+        _publish_file(run_dir / "history.jsonl", history)
+        _publish_file(run_dir / "metrics.json", metrics)
 
     def save(self, state: RunState) -> RunState:
         """Publish the next revision of the state currently held by the writer."""

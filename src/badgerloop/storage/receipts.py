@@ -73,8 +73,22 @@ def _read_step_file(path: Path, label: str) -> bytes:
     return path.read_bytes()
 
 
-def apply_result(
-    state: RunState, result: StepResult, step_dir: Path, current_tree: str
+def consume_result(
+    state: RunState, steps: Path, path: Path, current_tree: str | None
+) -> RunState:
+    """Validate a persisted result and return the state to publish."""
+    result = read_result(steps, path)
+    if result.run_id != state.run_id:
+        raise ValueError("result run_id does not match the run")
+    if result.step_id in state.history:
+        return state
+    if result.step_id != state.pending:
+        raise ValueError("result does not match the pending step")
+    return _apply_result(state, result, steps / str(result.step_id), current_tree)
+
+
+def _apply_result(
+    state: RunState, result: StepResult, step_dir: Path, current_tree: str | None
 ) -> RunState:
     """Apply a verified result and aggregate usage in the same revision."""
     frozen = _read_step_file(step_dir / "request.json", "request")
