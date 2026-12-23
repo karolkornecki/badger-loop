@@ -17,6 +17,16 @@ class Change:
     path: str
 
 
+@dataclass(frozen=True)
+class _TreeChange:
+    status: str
+    path: str
+    old_mode: bytes
+    new_mode: bytes
+    old_oid: bytes
+    new_oid: bytes
+
+
 @contextmanager
 def _temporary_index(repo: Path) -> Iterator[Path]:
     with TemporaryDirectory(
@@ -52,23 +62,54 @@ def snapshot(repo: Path, baseline: str) -> str:
 
 def changes(repo: Path, before: str, after: str) -> list[Change]:
     """List file changes, treating a move as a deletion and an addition."""
+    return [
+        Change(change.status, change.path)
+        for change in _tree_changes(repo, before, after)
+    ]
+
+
+def _tree_changes(repo: Path, before: str, after: str) -> Iterator[_TreeChange]:
     output = run_git(
         repo,
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--no-renames",
-        "--name-status",
+        "--raw",
+        "--no-abbrev",
+        "--ignore-submodules=none",
         "-z",
         _object_id(before),
         _object_id(after),
         "--",
     )
     fields = output.split(b"\0")[:-1]
-    return [
-        Change(status.decode("ascii"), os.fsdecode(path))
-        for status, path in zip(fields[::2], fields[1::2], strict=True)
-    ]
+    for metadata, path in zip(fields[::2], fields[1::2], strict=True):
+        old_mode, new_mode, old_oid, new_oid, status = metadata[1:].split()
+        yield _TreeChange(
+            status.decode("ascii"),
+            os.fsdecode(path),
+            old_mode,
+            new_mode,
+            old_oid,
+            new_oid,
+        )
+
+
+def _has_ignored_files(repo: Path, baseline: str) -> bool:
+    with _temporary_index(repo) as index:
+        run_git(repo, "read-tree", _object_id(baseline), index=index)
+        return bool(
+            run_git(
+                repo,
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                index=index,
+            )
+        )
 
 
 def create_patch(repo: Path, baseline: str, tree: str) -> bytes:
