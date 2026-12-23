@@ -1,0 +1,69 @@
+{
+  "$defs": {
+    "FixAnswer": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Id",
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "FIXED",
+            "DISPUTED",
+            "DEFERRED",
+            "BLOCKED"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "reason": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Reason",
+          "type": "string"
+        },
+        "evidence": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Evidence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "action",
+        "reason",
+        "evidence"
+      ],
+      "title": "FixAnswer",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {
+      "const": "RESPONDED",
+      "title": "Verdict",
+      "type": "string"
+    },
+    "answers": {
+      "items": {
+        "$ref": "#/$defs/FixAnswer"
+      },
+      "title": "Answers",
+      "type": "array"
+    }
+  },
+  "required": [
+    "verdict",
+    "answers"
+  ],
+  "title": "FixResponse",
+  "type": "object"
+}

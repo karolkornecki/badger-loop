@@ -1,0 +1,26 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {
+      "enum": [
+        "TEST_WRITTEN",
+        "BLOCKED"
+      ],
+      "title": "Verdict",
+      "type": "string"
+    },
+    "reason": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "required": [
+    "verdict",
+    "reason"
+  ],
+  "title": "RedResponse",
+  "type": "object"
+}
