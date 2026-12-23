@@ -1,0 +1,35 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {
+      "enum": [
+        "REFACTORED",
+        "NO_CHANGE",
+        "BLOCKED"
+      ],
+      "title": "Verdict",
+      "type": "string"
+    },
+    "reason": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Reason",
+      "type": "string"
+    },
+    "evidence": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Evidence",
+      "type": "string"
+    }
+  },
+  "required": [
+    "verdict",
+    "reason",
+    "evidence"
+  ],
+  "title": "RefactorResponse",
+  "type": "object"
+}
