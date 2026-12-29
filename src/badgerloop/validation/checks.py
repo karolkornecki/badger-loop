@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from badgerloop.config import Task
+from badgerloop.domain.models import FixPhase
 from badgerloop.execution.process import RawRun
 from badgerloop.validation.evidence import (
     Baseline,
@@ -303,6 +304,25 @@ class RefactorGate:
         return self.status == "PASSED"
 
 
+@dataclass(frozen=True)
+class FixGate:
+    status: Literal["PASSED", "FAILED"]
+    reason: str
+    tree: str
+    test_id: str | None
+    fixed_tree: str | None = None
+    passed_tests: int = 0
+    evidence_refs: tuple[str, ...] = ()
+    failed_check: tuple[str, ...] | None = None
+    passed: bool = False
+    suite_passed: bool = False
+    checks_passed: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "PASSED"
+
+
 def verify_green(
     repo: Path,
     revision: str,
@@ -366,6 +386,38 @@ def verify_refactor(
     )
 
 
+def verify_fix(
+    repo: Path,
+    revision: str,
+    baseline: Baseline,
+    before: str,
+    test_id: str,
+    task: Task,
+    argv: Sequence[str],
+    evidence_dir: Path,
+    execute: Callable[[Sequence[str]], RawRun],
+    *,
+    phase: FixPhase,
+    checks: Sequence[Sequence[str]] = (),
+    secret_values: Sequence[str] = (),
+) -> FixGate:
+    """Verify a FIX, including a no-change dispute."""
+    return _verify_regression(
+        repo,
+        revision,
+        baseline,
+        before,
+        test_id,
+        task,
+        argv,
+        evidence_dir,
+        execute,
+        phase=phase,
+        checks=checks,
+        secret_values=secret_values,
+    )
+
+
 def _verify_regression(
     repo: Path,
     revision: str,
@@ -377,11 +429,11 @@ def _verify_regression(
     evidence_dir: Path,
     execute: Callable[[Sequence[str]], RawRun],
     *,
-    phase: Literal["GREEN", "REFACTOR"],
+    phase: Literal["GREEN", "REFACTOR"] | FixPhase,
     verdict: Literal["REFACTORED", "NO_CHANGE"] | None = None,
     checks: Sequence[Sequence[str]] = (),
     secret_values: Sequence[str] = (),
-) -> GreenGate | RefactorGate:
+) -> GreenGate | RefactorGate | FixGate:
     tree = snapshot(repo, revision)
     evidence_dir = evidence_dir.resolve()
     if evidence_dir.is_relative_to(repo.resolve()):
@@ -393,7 +445,12 @@ def _verify_regression(
     passed = suite_passed = checks_passed = False
 
     def finish(status, reason):
-        gate_type = GreenGate if phase == "GREEN" else RefactorGate
+        gate_type = {
+            "GREEN": GreenGate,
+            "REFACTOR": RefactorGate,
+            "ASTRA_FIX": FixGate,
+            "OPUS_FIX": FixGate,
+        }[phase]
         result = gate_type(
             status,
             reason,
@@ -422,7 +479,12 @@ def _verify_regression(
         return result
 
     if not baseline.ok or baseline.report is None or before is None or test_id is None:
-        return finish("FAILED", "invalid_red" if phase == "GREEN" else "invalid_green")
+        return finish(
+            "FAILED",
+            {"GREEN": "invalid_red", "REFACTOR": "invalid_green"}.get(
+                phase, "invalid_fix"
+            ),
+        )
     if phase == "GREEN" and tree == before:
         return finish("FAILED", "no_production_change")
     if any(change.path in task.test_paths for change in changes(repo, before, tree)):
