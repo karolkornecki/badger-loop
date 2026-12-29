@@ -4,7 +4,11 @@ import json
 
 from badgerloop.domain.findings import is_open, open_blocker_ids
 from badgerloop.domain.models import StepRequest
-from badgerloop.storage.recovery import read_history
+from badgerloop.storage.recovery import (
+    read_history,
+    read_pending_failure,
+    usage_summary,
+)
 from badgerloop.storage.state import StateStore, _publish_file
 from badgerloop.validation.evidence import PytestReport
 
@@ -41,11 +45,14 @@ def render_report(store: StateStore) -> dict:
                 if not (root / ref).is_file():
                     missing.append(ref)
             phases.append(data)
-        if state.pending is not None:
-            directory = root / "steps" / str(state.pending)
-            failure = directory / "failure.json"
-            if failure.is_file():
-                phases.append(json.loads(failure.read_text()))
+        failure = read_pending_failure(state, root / "steps")
+        if failure is not None:
+            directory = root / "steps" / str(failure.step_id)
+            request = StepRequest.from_json((directory / "request.json").read_text())
+            model = config["models"].get(request.model_alias, {})
+            entry = failure.model_dump(mode="json")
+            entry.update(model=model.get("model_id"), round=request.round)
+            phases.append(entry)
         tests = {}
         for label, path in [
             ("baseline", root / "baseline/pytest.json"),
@@ -87,6 +94,7 @@ def render_report(store: StateStore) -> dict:
             "findings": findings,
             "open_blockers": sorted(open_blocker_ids(state.findings)),
             "tests": tests,
+            "usage_summary": usage_summary(state, history, failure),
             "missing_evidence": missing,
             "limitations": [
                 "Human acceptance is pending.",
@@ -107,6 +115,8 @@ def render_report(store: StateStore) -> dict:
             f"Final tree: {data['final_tree']}",
             f"Patch: {patch}",
             f"Agent sessions: {state.counts.sessions}",
+            f"Run elapsed ms: {state.elapsed_ms}",
+            f"Measured usage: {json.dumps(data['usage_summary'])}",
             f"CLI versions: {json.dumps(state.cli_versions)}",
             f"Stop reason: {state.stop_reason}",
             "",
@@ -130,7 +140,7 @@ def render_report(store: StateStore) -> dict:
                 [
                     f"### {phase['phase']} — {outcome}",
                     f"- Model: {phase.get('model') or 'local controller'}; round: {phase.get('round')}",
-                    f"- Verified: {facts.get('ok')}; elapsed ms: {usage.get('elapsed_ms')}",
+                    f"- Verified: {facts.get('ok')}; phase elapsed ms: {phase.get('elapsed_ms')}; agent elapsed ms: {usage.get('elapsed_ms')}",
                     f"- Input tokens: {usage.get('input_total')}; output tokens: {usage.get('output_total')}",
                     *[
                         f"- Evidence: [{ref}]({ref})"

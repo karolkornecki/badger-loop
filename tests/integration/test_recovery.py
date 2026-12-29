@@ -300,3 +300,48 @@ def test_resume_blocks_next_step_when_applied_history_is_inconsistent(run, damag
     assert resumed.stop_reason == "HISTORY_INCONSISTENT"
     assert resumed.history == before.history
     assert resumed.counts == before.counts
+
+
+def test_persisted_failure_usage_is_applied_once_on_resume(run):
+    from badgerloop.domain.models import StepFailure
+
+    with run.locked() as writer:
+        step = reserve_red(run, writer)
+        failure = StepFailure(
+            schema_version=SCHEMA_VERSION,
+            run_id=run.run_id,
+            step_id=run.load().pending,
+            phase="RED",
+            tree_before=BASE,
+            failure={
+                "code": "CODEX_FAILED",
+                "phase": "RED",
+                "log_ref": "failure.log",
+                "process_terminated": True,
+                "effects_known": True,
+            },
+            usage={
+                "input_total": 100,
+                "cache_read": 20,
+                "cache_write": None,
+                "output_total": 60,
+                "reasoning_subset": 10,
+                "elapsed_ms": 50,
+                "complete": True,
+            },
+            elapsed_ms=70,
+        )
+        (step.step_dir / "failure.json").write_text(failure.to_json())
+    with run.locked() as writer:
+        failed = writer.resume(current_tree=BASE, previous_process_stopped=True)
+        repeated = writer.resume(current_tree=BASE, previous_process_stopped=True)
+        writer.regenerate_views()
+    assert failed == repeated == run.load()
+    assert failed.status == "FAILED"
+    assert failed.usage.total_tokens == 160
+    assert failed.elapsed_ms == 70
+    metrics = (run.run_dir / "metrics.json").read_bytes()
+    with run.locked() as writer:
+        writer.regenerate_views()
+    assert (run.run_dir / "metrics.json").read_bytes() == metrics
+    assert json.loads(metrics)["usage_summary"]["total_tokens"] == 160

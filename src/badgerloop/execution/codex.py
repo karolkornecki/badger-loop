@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from badgerloop.accounting.usage import normalize_codex_usage
 from badgerloop.config import ModelTargets
 from badgerloop.context.build import PromptBundle
 from badgerloop.domain.models import (
@@ -200,36 +201,43 @@ def _read_events(raw: RawRun, model_id: str) -> tuple[str, str | None, StepUsage
 
 
 def _usage(data: object, elapsed_ms: int) -> StepUsage:
-    if data is None:
-        data = {}
-    if not isinstance(data, dict):
-        raise CodexError("invalid Codex usage object")
+    try:
+        return normalize_codex_usage(data, elapsed_ms=elapsed_ms)
+    except (TypeError, ValueError) as error:
+        raise CodexError(str(error)) from error
 
-    def count(name: str) -> int | None:
-        value = data.get(name)
-        if value is not None and (type(value) is not int or value < 0):
-            raise CodexError(f"invalid Codex token count: {name}")
-        return value
 
-    input_total = count("input_tokens")
-    cache_read = count("cached_input_tokens")
-    output_total = count("output_tokens")
-    reasoning = count("reasoning_output_tokens")
-    if (
-        input_total is not None and cache_read is not None and cache_read > input_total
-    ) or (
-        output_total is not None and reasoning is not None and reasoning > output_total
-    ):
-        raise CodexError("inconsistent Codex token counts")
-    return StepUsage(
-        input_total=input_total,
-        cache_read=cache_read,
-        cache_write=None,
-        output_total=output_total,
-        reasoning_subset=reasoning,
-        elapsed_ms=elapsed_ms,
-        complete=input_total is not None and output_total is not None,
-    )
+def observed_usage(raw: RawRun) -> StepUsage:
+    """Recover a completed usage summary even if the response or process failed."""
+    thread = None
+    started = False
+    usage = None
+    for line in raw.stdout.splitlines():
+        try:
+            event = _read_json(line.decode("utf-8"))
+            if not isinstance(event, dict):
+                break
+            kind = event.get("type")
+            if kind == "thread.started":
+                if thread is not None or not isinstance(event.get("thread_id"), str):
+                    break
+                thread = event["thread_id"]
+            elif thread is None or event.get("thread_id", thread) != thread:
+                break
+            elif kind == "turn.started":
+                if started:
+                    break
+                started = True
+            elif kind == "turn.completed" and started:
+                observed = _usage(event.get("usage"), raw.elapsed_ms)
+                if usage is not None and observed != usage:
+                    return _usage(None, raw.elapsed_ms)
+                usage = observed
+            elif kind in ("turn.failed", "error"):
+                break
+        except (ValueError, CodexError):
+            break
+    return usage or _usage(None, raw.elapsed_ms)
 
 
 def run_codex(

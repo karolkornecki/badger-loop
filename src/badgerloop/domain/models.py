@@ -358,6 +358,7 @@ class StepResult(_StepHeader):
     response: AgentResponse | ValidationResponse
     facts: RedFacts | CheckFacts | RefactorFacts | ReviewFacts
     usage: StepUsage | None = None
+    elapsed_ms: NonNegativeInt | None = None
 
     @field_validator("response", mode="before")
     @classmethod
@@ -396,6 +397,8 @@ class Failure(_ProtocolModel):
 
 class StepFailure(_StepHeader):
     failure: Failure
+    usage: StepUsage | None = None
+    elapsed_ms: NonNegativeInt | None = None
 
     @model_validator(mode="after")
     def _check_failure_phase(self) -> Self:

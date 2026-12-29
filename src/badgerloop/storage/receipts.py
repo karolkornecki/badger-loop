@@ -5,10 +5,10 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
+from badgerloop.accounting.usage import add_run_usage
 from badgerloop.domain.models import (
     ReviewFacts,
     RunState,
-    RunUsage,
     StepRequest,
     StepResult,
 )
@@ -113,13 +113,5 @@ def _apply_result(
     updated = advance(state, result)
     updated.history.append(result.step_id)
     if result.phase != "VALIDATE":
-        total = None if state.usage is None else state.usage.total_tokens
-        complete = state.usage is None or state.usage.complete
-        usage = result.usage
-        if usage is None or usage.input_total is None or usage.output_total is None:
-            complete = False
-        else:
-            total = (total or 0) + usage.input_total + usage.output_total
-            complete = complete and usage.complete
-        updated.usage = RunUsage(total_tokens=total, complete=complete)
+        updated.usage = add_run_usage(state.usage, result.usage)
     return updated

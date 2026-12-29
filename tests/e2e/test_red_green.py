@@ -98,6 +98,8 @@ for event in (
     {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}},
 ):
     print(json.dumps(event), flush=True)
+if mode == 'review-usage-error':
+    sys.exit(7)
 """
 
 
@@ -136,6 +138,8 @@ for kind, part in (
     ('step_finish', {'id': 'finish', 'type': 'step-finish', 'reason': 'stop', 'tokens': {'input': 2, 'output': 1, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}}}),
 ):
     print(json.dumps({'type': kind, 'timestamp': 1, 'sessionID': session, 'part': part | {'sessionID': session, 'messageID': 'msg_final'}}), flush=True)
+if mode == 'opus-usage-error':
+    sys.exit(7)
 """
 
 
@@ -915,3 +919,43 @@ def test_rl_24_05_report_failure_can_be_regenerated_without_execution(
     assert report["status"] == state.status
     assert (store.run_dir / "report.md").is_file()
     assert store.load() == state
+
+
+def test_rl_25_05_failed_session_usage_is_retained_and_reported(project):
+    from badgerloop.report import render_report
+
+    store, _, _, run = project
+    run()
+    before = run(refactor=True)
+    state = run("review-usage-error", astra=True)
+    assert state.status == "FAILED"
+    assert state.usage.total_tokens == before.usage.total_tokens + 15
+    assert state.elapsed_ms > before.elapsed_ms
+    report = render_report(store)
+    assert report["usage_summary"]["total_tokens"] == 60
+    assert report["phases"][-1]["usage"]["input_total"] == 10
+    assert report["phases"][-1]["usage"]["output_total"] == 5
+    assert report["phases"][-1]["model"] == "test-astra"
+    assert render_report(store) == report
+    assert store.load() == state
+
+
+def test_failed_opus_usage_preserves_recorded_increments(project):
+    from badgerloop.report import render_report
+
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    before = run(astra=True)
+    state = run("opus-usage-error", opus=True)
+    assert state.status == "FAILED"
+    assert state.usage.total_tokens == before.usage.total_tokens + 3
+    assert not state.usage.complete
+    report = render_report(store)
+    assert report["usage_summary"]["total_tokens"] == 63
+    assert report["phases"][-1]["usage"]["input_total"] == 2
+    assert report["phases"][-1]["usage"]["output_total"] == 1
+    assert report["phases"][-1]["model"] == "test/opus"
+    metrics = json.loads((store.run_dir / "metrics.json").read_text())
+    assert metrics["usage_summary"] == report["usage_summary"]
+    assert metrics["elapsed_ms"] == state.elapsed_ms

@@ -6,6 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from badgerloop.accounting.usage import (
+    UsageObservation,
+    aggregate_session,
+    normalize_opencode_usage,
+)
 from badgerloop.config import ModelTargets
 from badgerloop.context.build import PromptBundle
 from badgerloop.domain.models import (
@@ -165,7 +170,7 @@ def _read_events(raw: RawRun) -> tuple[str, str, str, StepUsage]:
             if kind == "text":
                 messages[message_id].append(part["text"])
             continue
-        usage_parts.append(part.get("tokens"))
+        usage_parts.append((part_id, part.get("tokens")))
         reason = part.get("reason")
         if reason == "stop" and message_id not in continued_messages:
             final_message = message_id
@@ -193,35 +198,53 @@ def _identifier(data: dict, key: str) -> str:
 
 
 def _usage(parts: list, elapsed_ms: int) -> StepUsage:
-    counts = {name: [] for name in ("input", "output", "reasoning", "read", "write")}
-    for tokens in parts:
-        if tokens is None:
-            tokens = {}
-        if not isinstance(tokens, dict):
-            raise OpenCodeError("invalid OpenCode token data")
-        cache = tokens.get("cache", {})
-        if not isinstance(cache, dict):
-            raise OpenCodeError("invalid OpenCode cache token data")
-        for name, values in counts.items():
-            value = (cache if name in ("read", "write") else tokens).get(name)
-            if value is not None and (type(value) is not int or value < 0):
-                raise OpenCodeError(f"invalid OpenCode token count: {name}")
-            values.append(value)
+    try:
+        observations = [
+            UsageObservation(event_id, normalize_opencode_usage(tokens, elapsed_ms=0))
+            for event_id, tokens in parts
+        ]
+        return aggregate_session(observations, cumulative=False, elapsed_ms=elapsed_ms)
+    except (TypeError, ValueError) as error:
+        raise OpenCodeError(str(error)) from error
 
-    def total(*names):
-        values = [value for name in names for value in counts[name]]
-        return None if any(value is None for value in values) else sum(values)
 
-    input_total = total("input", "read", "write")
-    output_total = total("output", "reasoning")
-    return StepUsage(
-        input_total=input_total,
-        cache_read=total("read"),
-        cache_write=total("write"),
-        output_total=output_total,
-        reasoning_subset=total("reasoning"),
-        elapsed_ms=elapsed_ms,
-        complete=input_total is not None and output_total is not None,
+def observed_usage(raw: RawRun) -> StepUsage:
+    """Recover recorded increments from a failed session's valid event prefix."""
+    session_id = None
+    active_message = None
+    parts = []
+    completed = False
+    for line in raw.stdout.splitlines():
+        try:
+            event = _read_json(line.decode("utf-8"))
+            if not isinstance(event, dict) or event.get("type") == "error":
+                break
+            identifier = _identifier(event, "sessionID")
+            if session_id is None:
+                session_id = identifier
+            if identifier != session_id:
+                break
+            part = event.get("part")
+            if not isinstance(part, dict) or part.get("sessionID") != session_id:
+                break
+            message_id = _identifier(part, "messageID")
+            kind = event.get("type")
+            if kind == "step_start" and part.get("type") == "step-start":
+                active_message = message_id
+            elif kind == "step_finish" and part.get("type") == "step-finish":
+                if message_id != active_message:
+                    break
+                parts.append((_identifier(part, "id"), part.get("tokens")))
+                completed = part.get("reason") == "stop"
+                active_message = None
+        except (ValueError, OpenCodeError):
+            break
+    try:
+        usage = _usage(parts, raw.elapsed_ms)
+    except OpenCodeError:
+        return _usage([], raw.elapsed_ms)
+    return (
+        usage if completed and raw.ok else usage.model_copy(update={"complete": False})
     )
 
 
