@@ -8,6 +8,7 @@ import pytest
 from badgerloop import controller
 from badgerloop.config import load_config, load_task
 from badgerloop.context.instructions import collect_instructions
+from badgerloop.context.skills import freeze_skills
 from badgerloop.domain.models import StepRequest, StepResult
 from badgerloop.execution.codex import SUPPORTED_VERSION
 from badgerloop.execution.process import ProcessRunner
@@ -21,7 +22,7 @@ from pathlib import Path
 from uuid import uuid4
 args = sys.argv[1:]
 schema = json.loads(Path(args[args.index('--output-schema') + 1]).read_text())
-phase = 'RED' if schema['title'] == 'RedResponse' else 'GREEN'
+phase = {'RedResponse': 'RED', 'GreenResponse': 'GREEN', 'RefactorResponse': 'REFACTOR'}[schema['title']]
 prompt = sys.stdin.read()
 mode = os.environ['MODE']
 if phase == 'RED':
@@ -32,7 +33,7 @@ if phase == 'RED':
         if mode != 'no-test':
             with Path('tests/test_email.py').open('a') as file:
                 file.write("\\ndef test_empty_email():\\n    assert is_valid_email('') is False\\n")
-else:
+elif phase == 'GREEN':
     response = {'verdict': 'IMPLEMENTED', 'reason': 'Changed implementation'}
     if mode == 'bad-green':
         Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return True if value else True\\n')
@@ -40,6 +41,19 @@ else:
         Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return False\\n')
     else:
         Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return bool(value)\\n')
+else:
+    if mode == 'refactor-blocked':
+        response = {'verdict': 'BLOCKED', 'reason': 'Cannot safely simplify', 'evidence': 'GREEN remains available'}
+    elif mode in ('refactored', 'refactor-failed', 'refactored-without-change'):
+        response = {'verdict': 'REFACTORED', 'reason': 'Simplified', 'evidence': 'Rechecked invariants'}
+    else:
+        response = {'verdict': 'NO_CHANGE', 'reason': 'Already minimal', 'evidence': 'No safe simplification'}
+    if mode in ('refactored', 'no-change-with-edit'):
+        Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return value != ""\\n')
+    elif mode == 'refactor-failed':
+        Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return False\\n')
+    elif mode == 'refactor-skill-change':
+        Path('.agents/skills/badgerloop-simplify/SKILL.md').write_text('changed')
 Path(args[args.index('--output-last-message') + 1]).write_text(json.dumps(response))
 for event in (
     {'type': 'thread.started', 'thread_id': str(uuid4())},
@@ -65,6 +79,16 @@ def project(tmp_path):
         "from src.email_check import is_valid_email\n\ndef test_known_email():\n    assert is_valid_email('a@b.pl') is True\n"
     )
     (source / "AGENTS.md").write_text("Preserve existing behavior.\n")
+    for name in ("badgerloop-preserve-behavior", "badgerloop-simplify"):
+        directory = source / ".agents" / "skills" / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Check behavior.\nmetadata:\n  version: '1'\n---\nCheck invariants.\n"
+        )
+        (directory / "agents").mkdir()
+        (directory / "agents/openai.yaml").write_text(
+            "policy:\n  allow_implicit_invocation: false\n"
+        )
     run_git(source, "add", ".")
     run_git(
         source,
@@ -109,6 +133,10 @@ def project(tmp_path):
     instructions = collect_instructions(
         workspace, (*task.test_paths, *task.production_paths)
     )
+    manifest = freeze_skills(
+        (workspace / ".agents/skills",),
+        ("badgerloop-preserve-behavior", "badgerloop-simplify"),
+    )
     runner = ProcessRunner()
     env = {
         "PATH": f"{Path(sys.executable).parent}:{os.defpath}",
@@ -131,8 +159,9 @@ def project(tmp_path):
     )
     assert baseline.ok
 
-    def run(mode="success"):
-        return controller.run_red_green(
+    def run(mode="success", *, refactor=False):
+        action = controller.run_refactor if refactor else controller.run_red_green
+        return action(
             store,
             workspace,
             revision,
@@ -147,6 +176,7 @@ def project(tmp_path):
             cli_version=SUPPORTED_VERSION,
             max_context_bytes=100_000,
             executable=str(helper),
+            skill_manifest=manifest,
         )
 
     return store, source, workspace, run
@@ -260,3 +290,136 @@ def test_green_facts_distinguish_target_pass_from_regression_failure(project):
     assert green[1].facts.passed
     assert not green[1].facts.suite_passed
     assert not green[1].facts.checks_passed
+
+
+def test_rl_19_01_and_02_dedicated_refactor_no_change_uses_frozen_skills(project):
+    store, _, workspace, run = project
+    green = run()
+    assert green.phase == "REFACTOR"
+    state = run("no-change", refactor=True)
+    assert state.phase == "ASTRA"
+    assert state.status == "RUNNING"
+    assert state.counts.sessions == 3
+    assert state.trees["refactor"] == state.trees["green"] == green.tree
+    assert state.tree == green.tree
+    request, result = records(store, state)[-1]
+    assert request.phase == "REFACTOR"
+    assert request.green_tree == green.tree
+    assert request.skills == ["badgerloop-preserve-behavior", "badgerloop-simplify"]
+    assert result.response.verdict == "NO_CHANGE"
+    assert result.facts.skills_ok and result.facts.suite_passed
+    directory = store.run_dir / "steps" / str(request.step_id)
+    prompt = (directory / "prompt.txt").read_text()
+    assert "$badgerloop-preserve-behavior" in prompt
+    assert "$badgerloop-simplify" in prompt
+    assert state.skills_digest and state.skills_digest not in prompt
+    assert (directory / "refactor.patch").read_bytes() == b""
+    assert (
+        (workspace / "src/email_check.py").read_text().endswith("return bool(value)\n")
+    )
+    assert run("no-change", refactor=True) == state
+
+
+@pytest.mark.parametrize("mode", ["no-change-with-edit", "refactored-without-change"])
+def test_rl_19_03_refactor_verdict_must_match_observed_tree(project, mode):
+    store, _, _, run = project
+    green = run()
+    state = run(mode, refactor=True)
+    assert state.status == "FAILED"
+    assert state.phase == "REFACTOR"
+    assert state.counts.sessions == 3
+    assert state.trees["green"] == green.tree
+    assert "refactor" not in state.trees
+    request, result = records(store, state)[-1]
+    assert not result.facts.ok
+    record = json.loads(
+        (
+            store.run_dir / "steps" / str(request.step_id) / "checks/refactor.json"
+        ).read_text()
+    )
+    assert record["reason"] == "verdict_mismatch"
+
+
+def test_rl_19_04_valid_refactor_records_new_tree_and_patch(project):
+    store, _, workspace, run = project
+    green = run()
+    state = run("refactored", refactor=True)
+    assert state.status == "RUNNING"
+    assert state.phase == "ASTRA"
+    assert state.trees["green"] == green.tree
+    assert state.trees["refactor"] == state.tree != green.tree
+    request, result = records(store, state)[-1]
+    assert result.facts.ok and result.facts.suite_passed and result.facts.skills_ok
+    patch = store.run_dir / "steps" / str(request.step_id) / "refactor.patch"
+    assert b'return value != ""' in patch.read_bytes()
+    assert patch.relative_to(store.run_dir).as_posix() in result.facts.evidence_refs
+    assert 'return value != ""' in (workspace / "src/email_check.py").read_text()
+
+
+def test_rl_19_05_failed_refactor_retains_green_and_failed_patch(project):
+    store, _, workspace, run = project
+    green = run()
+    state = run("refactor-failed", refactor=True)
+    assert state.status == "FAILED"
+    assert state.phase == "REFACTOR"
+    assert state.counts.sessions == 3
+    assert state.tree == state.trees["green"] == green.tree
+    assert "refactor" not in state.trees
+    request, result = records(store, state)[-1]
+    assert not result.facts.suite_passed
+    assert result.facts.tree_after != green.tree
+    directory = store.run_dir / "steps" / str(request.step_id)
+    assert b"return False" in (directory / "refactor.patch").read_bytes()
+    assert (directory / "checks/suite/pytest.json").is_file()
+    assert b"return bool(value)" in run_git(
+        workspace, "show", f"{green.tree}:src/email_check.py"
+    )
+    assert run("refactor-failed", refactor=True) == state
+
+
+def test_rl_19_06_blocked_refactor_requires_attention_without_rollback(project):
+    store, _, workspace, run = project
+    green = run()
+    state = run("refactor-blocked", refactor=True)
+    assert state.status == "NEEDS_HUMAN_ATTENTION"
+    assert state.phase == "REFACTOR"
+    assert state.counts.sessions == 3
+    assert state.tree == green.tree
+    request, result = records(store, state)[-1]
+    assert result.response.verdict == "BLOCKED"
+    assert result.facts.skills_ok
+    assert result.facts.tree_after == green.tree
+    assert (
+        (workspace / "src/email_check.py").read_text().endswith("return bool(value)\n")
+    )
+    assert (
+        store.run_dir / "steps" / str(request.step_id) / "refactor.patch"
+    ).read_bytes() == b""
+
+
+def test_changed_skill_manifest_prevents_refactor_session(project):
+    store, _, workspace, run = project
+    green = run()
+    (workspace / ".agents/skills/badgerloop-simplify/SKILL.md").write_text(
+        "changed after GREEN"
+    )
+    state = run("no-change", refactor=True)
+    assert state.status == "FAILED"
+    assert state.stop_reason == "SKILL_MANIFEST_INVALID"
+    assert state.counts.sessions == 2
+    assert state.tree == green.tree
+    assert len(records(store, state)) == 2
+
+
+def test_refactor_rechecks_skill_manifest_after_session(project):
+    store, _, _, run = project
+    green = run()
+    state = run("refactor-skill-change", refactor=True)
+    assert state.status == "FAILED"
+    assert state.counts.sessions == 3
+    assert state.trees["green"] == green.tree
+    request, result = records(store, state)[-1]
+    assert not result.facts.skills_ok
+    directory = store.run_dir / "steps" / str(request.step_id)
+    assert not json.loads((directory / "skill-check.json").read_text())["ok"]
+    assert not (directory / "checks").exists()

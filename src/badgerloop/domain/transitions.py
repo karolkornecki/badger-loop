@@ -88,6 +88,9 @@ def _apply_result(state: RunState, receipt: StepResult) -> None:
     if not facts.scope_ok or facts.exit_code != 0:
         state.status = "FAILED"
         return
+    if isinstance(facts, RefactorFacts) and not facts.skills_ok:
+        state.status = "FAILED"
+        return
     if response.verdict == "BLOCKED":
         state.status = "NEEDS_HUMAN_ATTENTION"
         return
@@ -158,7 +161,7 @@ def _apply_checked_step(
         _record_tree(state, "green", facts.tree_after)
         state.phase = "REFACTOR"
     elif isinstance(response, RefactorResponse) and isinstance(facts, RefactorFacts):
-        if facts.skills_ok and changed == (response.verdict == "REFACTORED"):
+        if changed == (response.verdict == "REFACTORED"):
             _record_tree(state, "refactor", facts.tree_after)
             state.phase = "ASTRA"
         else:

@@ -1,6 +1,7 @@
-"""Controller orchestration of the initial RED and GREEN development sessions."""
+"""Controller orchestration of the RED, GREEN and REFACTOR sessions."""
 
 import fcntl
+import json
 import os
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -9,14 +10,21 @@ from pathlib import Path
 from uuid import uuid4
 
 from badgerloop.config import Config, Task
+from badgerloop.context._files import ContextError
 from badgerloop.context.build import ContextMaterial, build_context
 from badgerloop.context.instructions import InstructionManifest
+from badgerloop.context.skills import (
+    SkillManifest,
+    select_refactor_skills,
+    verify_skills,
+)
 from badgerloop.domain.models import (
     SCHEMA_VERSION,
     CheckFacts,
     Failure,
     PreflightReceipt,
     RedFacts,
+    RefactorFacts,
     ReviewLimits,
     RunState,
     StepFailure,
@@ -30,11 +38,16 @@ from badgerloop.execution.process import RawRun
 from badgerloop.storage.receipts import read_result
 from badgerloop.storage.recovery import RunConflictError, recovery_required
 from badgerloop.storage.state import BusyError, StateStore, _publish_file
-from badgerloop.validation.checks import RedGate, verify_green, verify_red
+from badgerloop.validation.checks import (
+    RedGate,
+    verify_green,
+    verify_red,
+    verify_refactor,
+)
 from badgerloop.validation.evidence import Baseline, PytestReport, complete_test_reports
 from badgerloop.workspace._git import run_git
-from badgerloop.workspace.git import changes, snapshot
-from badgerloop.workspace.scope import ScopeError, verify_changes
+from badgerloop.workspace.git import changes, create_patch, snapshot
+from badgerloop.workspace.scope import ScopeError, build_scoped_patch, verify_changes
 
 
 def run_red_green(
@@ -54,8 +67,92 @@ def run_red_green(
     max_context_bytes: int,
     executable: str = "codex",
     secret_values: Sequence[str] = (),
+    skill_manifest: SkillManifest | None = None,
 ) -> RunState:
-    """Run the first two sessions against a preflight-approved private copy."""
+    """Run the initial RED and GREEN sessions against an approved private copy."""
+    return _run_development(
+        store,
+        workspace,
+        revision,
+        baseline,
+        config,
+        task,
+        instructions,
+        staging_root=staging_root,
+        execute_agent=execute_agent,
+        execute_validation=execute_validation,
+        agent_env=agent_env,
+        cli_version=cli_version,
+        max_context_bytes=max_context_bytes,
+        executable=executable,
+        secret_values=secret_values,
+        skill_manifest=skill_manifest,
+        phases=("RED", "GREEN"),
+    )
+
+
+def run_refactor(
+    store: StateStore,
+    workspace: Path,
+    revision: str,
+    baseline: Baseline,
+    config: Config,
+    task: Task,
+    instructions: InstructionManifest,
+    *,
+    staging_root: Path,
+    execute_agent: Callable[..., RawRun],
+    execute_validation: Callable[[Sequence[str]], RawRun],
+    agent_env: Mapping[str, str],
+    cli_version: str,
+    max_context_bytes: int,
+    executable: str = "codex",
+    secret_values: Sequence[str] = (),
+    skill_manifest: SkillManifest,
+) -> RunState:
+    """Run the dedicated REFACTOR session after accepted GREEN."""
+    return _run_development(
+        store,
+        workspace,
+        revision,
+        baseline,
+        config,
+        task,
+        instructions,
+        staging_root=staging_root,
+        execute_agent=execute_agent,
+        execute_validation=execute_validation,
+        agent_env=agent_env,
+        cli_version=cli_version,
+        max_context_bytes=max_context_bytes,
+        executable=executable,
+        secret_values=secret_values,
+        skill_manifest=skill_manifest,
+        phases=("REFACTOR",),
+    )
+
+
+def _run_development(
+    store: StateStore,
+    workspace: Path,
+    revision: str,
+    baseline: Baseline,
+    config: Config,
+    task: Task,
+    instructions: InstructionManifest,
+    *,
+    staging_root: Path,
+    execute_agent: Callable[..., RawRun],
+    execute_validation: Callable[[Sequence[str]], RawRun],
+    agent_env: Mapping[str, str],
+    cli_version: str,
+    max_context_bytes: int,
+    executable: str = "codex",
+    secret_values: Sequence[str] = (),
+    skill_manifest: SkillManifest | None,
+    phases: tuple[str, ...],
+) -> RunState:
+    """Run only the requested development phases using one durable workflow."""
     workspace, run_dir, staging_root = separate_directories(
         workspace, store.run_dir, staging_root
     )
@@ -67,16 +164,31 @@ def run_red_green(
     started = time.monotonic()
     with store.locked() as writer, _workspace_lock(workspace):
         state = store.load()
-        if state.status != "RUNNING" or state.phase not in (
-            "PREFLIGHT",
-            "RED",
-            "GREEN",
-        ):
+        allowed_phases = ("PREFLIGHT", *phases) if "RED" in phases else phases
+        if state.status != "RUNNING" or state.phase not in allowed_phases:
             return state
         if state.pending is not None:
             return writer.save(recovery_required(state, "PREVIOUS_PROCESS_UNCONFIRMED"))
         if cli_version.removeprefix("codex-cli ") != SUPPORTED_VERSION:
             raise RunConflictError("unsupported Codex version")
+        if state.skills_digest is not None and skill_manifest is None:
+            raise RunConflictError("approved skill manifest is required")
+        if skill_manifest is not None:
+            try:
+                verify_skills(skill_manifest)
+                select_refactor_skills(
+                    config.refactor, skill_manifest, production_changed=True
+                )
+            except ContextError as error:
+                _write_once(run_dir / "skill-error.log", str(error).encode("utf-8"))
+                return writer.save(
+                    state.model_copy(
+                        update={
+                            "status": "FAILED",
+                            "stop_reason": "SKILL_MANIFEST_INVALID",
+                        }
+                    )
+                )
         current = snapshot(workspace, revision)
         if state.phase == "PREFLIGHT":
             receipt = PreflightReceipt(
@@ -102,7 +214,14 @@ def run_red_green(
         ):
             return writer.save(recovery_required(state, "CURRENT_TREE_MISMATCH"))
         state = _bind_inputs(
-            writer, state, run_dir, config, task, instructions, cli_version
+            writer,
+            state,
+            run_dir,
+            config,
+            task,
+            instructions,
+            cli_version,
+            skill_manifest,
         )
         baseline_path = baseline.command.stdout_path.parent / "pytest.json"
         baseline_ref = _relative(run_dir, baseline_path)
@@ -115,7 +234,7 @@ def run_red_green(
             raise RunConflictError(
                 "baseline evidence does not match the approved baseline"
             )
-        while state.status == "RUNNING" and state.phase in ("RED", "GREEN"):
+        while state.status == "RUNNING" and state.phase in phases:
             remaining = (
                 config.budget.run_seconds
                 - state.elapsed_ms / 1000
@@ -146,19 +265,37 @@ def run_red_green(
                     )
                 )
             red = None
+            skills = ()
+            green_tree = None
             if state.phase == "RED":
                 material = _red_context(workspace, baseline, task)
                 allowed = task.test_paths
                 evidence_refs = [baseline_ref]
-            else:
+            elif state.phase == "GREEN":
                 red, material, evidence_refs = _green_context(
                     workspace, run_dir, state, task
                 )
                 allowed = task.production_paths
+            else:
+                if skill_manifest is None:
+                    raise RunConflictError(
+                        "REFACTOR requires an approved skill manifest"
+                    )
+                material, evidence_refs = _refactor_context(
+                    workspace, run_dir, state, task, secret_values
+                )
+                green_tree = state.trees["green"]
+                allowed = task.production_paths
+                skills = select_refactor_skills(
+                    config.refactor,
+                    skill_manifest,
+                    production_changed=state.trees.get("red") != green_tree,
+                )
+            step_id = uuid4()
             request = StepRequest(
                 schema_version=SCHEMA_VERSION,
                 run_id=state.run_id,
-                step_id=uuid4(),
+                step_id=step_id,
                 phase=state.phase,
                 tree_before=state.tree,
                 role="coder",
@@ -166,6 +303,11 @@ def run_red_green(
                 task_ref="task.json",
                 evidence_refs=evidence_refs,
                 allowed_files=list(allowed),
+                skills=list(skills),
+                green_tree=green_tree,
+                diff_ref=f"steps/{step_id}/green.patch"
+                if green_tree is not None
+                else None,
             )
             prompt = build_context(
                 request, task, instructions, material, max_bytes=max_context_bytes
@@ -177,6 +319,10 @@ def run_red_green(
                 )
             directory = prepared.step_dir
             _write_once(directory / "prompt.txt", prompt.text.encode("utf-8"))
+            if request.phase == "REFACTOR":
+                _write_once(
+                    directory / "green.patch", material.green_diff.encode("utf-8")
+                )
             try:
                 agent = run_codex(
                     request,
@@ -216,7 +362,10 @@ def run_red_green(
                 return state
             _write_raw(directory, agent.raw, agent.final_output, secret_values)
             gate = None
-            if agent.response.verdict != "BLOCKED":
+            skill_error = (
+                _skill_error(skill_manifest) if request.phase == "REFACTOR" else None
+            )
+            if agent.response.verdict != "BLOCKED" and skill_error is None:
                 if request.phase == "RED":
                     gate = verify_red(
                         workspace,
@@ -228,7 +377,7 @@ def run_red_green(
                         execute_validation,
                         secret_values=secret_values,
                     )
-                else:
+                elif request.phase == "GREEN":
                     gate = verify_green(
                         workspace,
                         revision,
@@ -241,6 +390,37 @@ def run_red_green(
                         checks=config.validation.checks,
                         secret_values=secret_values,
                     )
+                else:
+                    gate = verify_refactor(
+                        workspace,
+                        revision,
+                        baseline,
+                        green_tree,
+                        state.test_id,
+                        task,
+                        config.validation.suite,
+                        directory / "checks",
+                        execute_validation,
+                        verdict=agent.response.verdict,
+                        checks=config.validation.checks,
+                        secret_values=secret_values,
+                    )
+            if request.phase == "REFACTOR":
+                skill_error = skill_error or _skill_error(skill_manifest)
+                _write_once(
+                    directory / "skill-check.json",
+                    (
+                        json.dumps(
+                            {
+                                "ok": skill_error is None,
+                                "selected_skills": list(skills),
+                                "error": skill_error,
+                            },
+                            sort_keys=True,
+                        )
+                        + "\n"
+                    ).encode("utf-8"),
+                )
             tree = snapshot(workspace, revision)
             facts = _facts(
                 request,
@@ -253,7 +433,20 @@ def run_red_green(
                 run_dir,
                 directory,
                 secret_values,
+                skills_ok=skill_error is None,
             )
+            if request.phase == "REFACTOR":
+                refs = [
+                    *facts.evidence_refs,
+                    _relative(run_dir, directory / "skill-check.json"),
+                ]
+                if facts.scope_ok:
+                    patch_path = directory / "refactor.patch"
+                    _write_once(
+                        patch_path, create_patch(workspace, request.tree_before, tree)
+                    )
+                    refs.append(_relative(run_dir, patch_path))
+                facts = facts.model_copy(update={"evidence_refs": refs})
             result = StepResult(
                 **_header(request),
                 response=agent.response,
@@ -267,12 +460,16 @@ def run_red_green(
         return state
 
 
-def _bind_inputs(writer, state, run_dir, config, task, instructions, cli_version):
+def _bind_inputs(
+    writer, state, run_dir, config, task, instructions, cli_version, skill_manifest
+):
     inputs = {
         "config_digest": config.digest,
         "task_digest": task.digest,
         "instructions_digest": instructions.digest,
     }
+    if skill_manifest is not None:
+        inputs["skills_digest"] = skill_manifest.digest
     for key, value in inputs.items():
         previous = getattr(state, key)
         if previous is not None and previous != value:
@@ -288,6 +485,14 @@ def _bind_inputs(writer, state, run_dir, config, task, instructions, cli_version
         if path.exists():
             if path.read_bytes() != data:
                 raise RunConflictError(f"run input changed: {name}")
+        else:
+            _write_once(path, data)
+    if skill_manifest is not None:
+        path = run_dir / "skills.json"
+        data = (skill_manifest.to_json() + "\n").encode("utf-8")
+        if path.exists():
+            if path.read_bytes() != data:
+                raise RunConflictError("run input changed: skills.json")
         else:
             _write_once(path, data)
     updated = state.model_copy(update=inputs | {"cli_versions": versions})
@@ -387,8 +592,78 @@ def _green_context(repo, run_dir, state, task):
     return red, material, facts.evidence_refs
 
 
+def _refactor_context(repo, run_dir, state, task, secrets):
+    if (
+        not state.history
+        or state.test_id is None
+        or state.trees.get("green") != state.tree
+    ):
+        raise RunConflictError("REFACTOR requires an accepted GREEN result")
+    result = read_result(
+        run_dir / "steps", run_dir / "steps" / str(state.history[-1]) / "result.json"
+    )
+    facts = result.facts
+    if (
+        result.run_id != state.run_id
+        or result.phase != "GREEN"
+        or result.response.verdict != "IMPLEMENTED"
+        or not isinstance(facts, CheckFacts)
+        or not facts.ok
+        or not facts.scope_ok
+        or facts.exit_code != 0
+        or not facts.test_frozen
+        or not facts.passed
+        or not facts.suite_passed
+        or not facts.checks_passed
+        or facts.test_id != state.test_id
+        or facts.tree_after != state.tree
+        or result.tree_before != state.trees.get("red")
+    ):
+        raise RunConflictError(
+            "REFACTOR requires verified GREEN evidence for its current tree"
+        )
+    if not facts.evidence_refs or any(
+        not (run_dir / ref).is_file()
+        or not (run_dir / ref).resolve().is_relative_to(run_dir)
+        for ref in facts.evidence_refs
+    ):
+        raise RunConflictError("accepted GREEN evidence is missing")
+    test_path = state.test_id.split("::", 1)[0]
+    if test_path not in task.test_paths:
+        raise RunConflictError("accepted test path is outside the task")
+    diff = build_scoped_patch(
+        repo, state.trees["base"], state.tree, task=task, secret_values=secrets
+    )
+    material = ContextMaterial(
+        test_id=state.test_id,
+        frozen_test=_read_blob(repo, state.tree, test_path),
+        green_diff=diff.decode("utf-8"),
+        invariants=task.acceptance,
+    )
+    return material, facts.evidence_refs
+
+
+def _skill_error(manifest: SkillManifest) -> str | None:
+    try:
+        verify_skills(manifest)
+    except ContextError as error:
+        return str(error)
+    return None
+
+
 def _facts(
-    request, task, workspace, tree, state, gate, exit_code, run_dir, directory, secrets
+    request,
+    task,
+    workspace,
+    tree,
+    state,
+    gate,
+    exit_code,
+    run_dir,
+    directory,
+    secrets,
+    *,
+    skills_ok=True,
 ):
     changed = [change.path for change in changes(workspace, request.tree_before, tree)]
     scope_ok = True
@@ -413,7 +688,11 @@ def _facts(
             _relative(run_dir, directory / "checks" / f"{request.phase.lower()}.json")
         )
     common = {
-        "ok": gate is not None and gate.ok and tree == gate.tree and scope_ok,
+        "ok": gate is not None
+        and gate.ok
+        and tree == gate.tree
+        and scope_ok
+        and skills_ok,
         "exit_code": exit_code,
         "tree_after": tree,
         "changed_files": changed,
@@ -432,7 +711,7 @@ def _facts(
             and tree == gate.tree
             and scope_ok,
         )
-    return CheckFacts(
+    check_facts = CheckFacts(
         **common,
         test_id=state.test_id,
         test_frozen=not set(changed).intersection(task.test_paths),
@@ -440,6 +719,9 @@ def _facts(
         suite_passed=gate is not None and gate.suite_passed,
         checks_passed=gate is not None and gate.checks_passed,
     )
+    if request.phase == "REFACTOR":
+        return RefactorFacts(**check_facts.model_dump(), skills_ok=skills_ok)
+    return check_facts
 
 
 def _header(request):

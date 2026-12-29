@@ -1,15 +1,16 @@
 """Freeze approved skill sources before RED and verify them for REFACTOR."""
 
+import json
 import re
 import stat
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 
 import yaml
 
-from badgerloop.config import _UniqueKeyLoader
+from badgerloop.config import RefactorConfig, _UniqueKeyLoader
 from badgerloop.context._files import (
     ContextError,
     directory_exists,
@@ -37,6 +38,34 @@ class Skill:
 class SkillManifest:
     roots: tuple[Path, ...]
     skills: tuple[Skill, ...]
+
+    def to_json(self) -> str:
+        return json.dumps(
+            asdict(self), sort_keys=True, default=str, separators=(",", ":")
+        )
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.to_json().encode("utf-8")).hexdigest()
+
+
+def select_refactor_skills(
+    config: RefactorConfig, manifest: SkillManifest, *, production_changed: bool
+) -> tuple[str, ...]:
+    """Select approved names in configuration order for one REFACTOR session."""
+    names = list(config.mandatory_skills)
+    names.extend(
+        skill.name
+        for skill in config.optional_skills
+        if skill.when == "production_changed" and production_changed
+    )
+    selected = tuple(dict.fromkeys(names))
+    missing = set(selected) - {skill.name for skill in manifest.skills}
+    if missing:
+        raise ContextError(
+            f"missing approved REFACTOR skills: {', '.join(sorted(missing))}"
+        )
+    return selected
 
 
 def freeze_skills(
