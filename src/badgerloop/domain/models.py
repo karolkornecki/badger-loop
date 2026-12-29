@@ -279,6 +279,7 @@ class StepRequest(_StepHeader):
     allowed_files: list[RelativePath] = Field(default_factory=list)
     skills: list[Description] = Field(default_factory=list)
     green_tree: GitObjectId | None = None
+    hard_tokens: PositiveInt | None = None
 
     @model_validator(mode="after")
     def _check_phase_fields(self) -> Self:

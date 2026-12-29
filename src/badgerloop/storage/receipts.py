@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
+from badgerloop.accounting.budget import apply_actual
 from badgerloop.accounting.usage import add_run_usage
 from badgerloop.domain.models import (
     ReviewFacts,
@@ -114,4 +115,5 @@ def _apply_result(
     updated.history.append(result.step_id)
     if result.phase != "VALIDATE":
         updated.usage = add_run_usage(state.usage, result.usage)
+        updated = apply_actual(updated, request.hard_tokens)
     return updated
