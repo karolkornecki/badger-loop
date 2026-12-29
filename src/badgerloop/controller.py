@@ -18,7 +18,12 @@ from badgerloop.context.skills import (
     select_refactor_skills,
     verify_skills,
 )
-from badgerloop.domain.findings import FindingsError, apply_fix, is_open
+from badgerloop.domain.findings import (
+    FindingsError,
+    apply_fix,
+    is_open,
+    open_blocker_ids,
+)
 from badgerloop.domain.models import (
     SCHEMA_VERSION,
     CheckFacts,
@@ -32,6 +37,7 @@ from badgerloop.domain.models import (
     StepFailure,
     StepRequest,
     StepResult,
+    ValidationResponse,
 )
 from badgerloop.domain.transitions import advance
 from badgerloop.execution._layout import separate_directories
@@ -42,6 +48,7 @@ from badgerloop.execution.opencode import (
     run_opencode,
 )
 from badgerloop.execution.process import RawRun
+from badgerloop.report import render_report
 from badgerloop.storage.receipts import read_result
 from badgerloop.storage.recovery import (
     RunConflictError,
@@ -51,6 +58,7 @@ from badgerloop.storage.recovery import (
 from badgerloop.storage.state import BusyError, StateStore, _publish_file
 from badgerloop.validation.checks import (
     RedGate,
+    verify_final,
     verify_fix,
     verify_green,
     verify_red,
@@ -58,7 +66,7 @@ from badgerloop.validation.checks import (
 )
 from badgerloop.validation.evidence import Baseline, PytestReport, complete_test_reports
 from badgerloop.workspace._git import run_git
-from badgerloop.workspace.git import changes, create_patch, snapshot
+from badgerloop.workspace.git import changes, create_patch, snapshot, verify_patch
 from badgerloop.workspace.scope import ScopeError, build_scoped_patch, verify_changes
 
 
@@ -265,6 +273,237 @@ def run_fix(
         skill_manifest=skill_manifest,
         phases=("ASTRA_FIX", "OPUS_FIX"),
     )
+
+
+def run_validate(
+    store: StateStore,
+    workspace: Path,
+    revision: str,
+    baseline: Baseline,
+    config: Config,
+    task: Task,
+    instructions: InstructionManifest,
+    *,
+    execute_validation: Callable[[Sequence[str]], RawRun],
+    skill_manifest: SkillManifest,
+    secret_values: Sequence[str] = (),
+) -> RunState:
+    """Validate the approved tree once and publish an offline handoff."""
+    workspace = workspace.resolve()
+    run_dir = store.run_dir.resolve()
+    source = config.repo.resolve()
+    if any(
+        workspace.is_relative_to(path) or path.is_relative_to(workspace)
+        for path in (source, run_dir)
+    ):
+        raise ValueError("validation requires a separate private working copy")
+    with store.locked() as writer, _workspace_lock(workspace):
+        state = store.load()
+        if state.status == "RUNNING" and state.phase == "VALIDATE":
+            state = _finalize(
+                writer,
+                store,
+                workspace,
+                revision,
+                baseline,
+                config,
+                task,
+                instructions,
+                execute_validation,
+                skill_manifest,
+                secret_values,
+            )
+    if state.status != "RUNNING":
+        render_report(store)
+    return state
+
+
+def _finalize(
+    writer,
+    store,
+    workspace,
+    revision,
+    baseline,
+    config,
+    task,
+    instructions,
+    execute_validation,
+    skill_manifest,
+    secrets,
+):
+    state = store.load()
+    run_dir = store.run_dir
+    if state.pending is not None:
+        return writer.save(recovery_required(state, "PREVIOUS_PROCESS_UNCONFIRMED"))
+    current = snapshot(workspace, revision)
+    try:
+        verify_skills(skill_manifest)
+        if state.base_commit != revision or state.trees.get("base") != baseline.tree:
+            raise RunConflictError("baseline changed")
+        if not baseline.ok or baseline.report is None:
+            raise RunConflictError("baseline evidence is invalid")
+        baseline_path = baseline.command.stdout_path.parent / "pytest.json"
+        if (
+            not baseline.command.ok
+            or baseline.command.tree != baseline.tree
+            or PytestReport.model_validate_json(baseline_path.read_bytes())
+            != baseline.report
+        ):
+            raise RunConflictError("baseline evidence changed")
+        # Save the accepted tree's patch before any validation command can change files.
+        patch = build_scoped_patch(
+            workspace, baseline.tree, state.tree, task=task, secret_values=secrets
+        )
+        verify_patch(workspace, baseline.tree, patch, state.tree)
+        _publish_file(run_dir / "last-verified.patch", patch)
+        _publish_file(
+            run_dir / "handoff.json",
+            json.dumps(
+                {
+                    "workspace": str(workspace),
+                    "tree": state.tree,
+                    "files": [
+                        change.path
+                        for change in changes(workspace, baseline.tree, state.tree)
+                    ],
+                }
+            ).encode("utf-8"),
+        )
+        if current != state.tree:
+            return writer.save(
+                recovery_required(
+                    state.model_copy(update={"approval": None}), "CURRENT_TREE_MISMATCH"
+                )
+            )
+        checked = writer.resume(
+            current_tree=current,
+            previous_process_stopped=True,
+            config_digest=config.digest,
+            task_digest=task.digest,
+            instructions_digest=instructions.digest,
+            skills_digest=skill_manifest.digest,
+            cli_versions=state.cli_versions,
+        )
+        if checked.status != "RUNNING":
+            return checked
+        refs = _final_evidence(store, state, task)
+        if any(
+            change.path in task.test_paths
+            for change in changes(workspace, state.trees["red"], state.tree)
+        ):
+            raise RunConflictError("frozen test differs from accepted RED")
+    except (OSError, ValueError) as error:
+        _publish_file(run_dir / "final-evidence-error.log", str(error).encode("utf-8"))
+        return writer.save(
+            state.model_copy(
+                update={"status": "FAILED", "stop_reason": "FINAL_EVIDENCE_INVALID"}
+            )
+        )
+    request = StepRequest(
+        schema_version=SCHEMA_VERSION,
+        run_id=state.run_id,
+        step_id=uuid4(),
+        phase="VALIDATE",
+        tree_before=state.tree,
+        role="controller",
+        model_alias=None,
+        task_ref="task.json",
+        evidence_refs=refs,
+    )
+    prepared = writer.prepare(request)
+    directory = prepared.step_dir
+    gate = verify_final(
+        workspace,
+        revision,
+        baseline,
+        state.tree,
+        state.test_id,
+        task,
+        config.validation.suite,
+        directory / "checks",
+        execute_validation,
+        checks=config.validation.checks,
+        secret_values=secrets,
+    )
+    tree = snapshot(workspace, revision)
+    facts = _facts(
+        request,
+        task,
+        workspace,
+        tree,
+        state,
+        gate,
+        0 if gate.ok else 1,
+        run_dir,
+        directory,
+        secrets,
+    )
+    result = StepResult(
+        **_header(request), response=ValidationResponse(verdict="CHECKED"), facts=facts
+    )
+    path = directory / "result.json"
+    _write_once(path, (result.to_json() + "\n").encode("utf-8"))
+    state = writer.consume(path, current_tree=tree)
+    writer.regenerate_views()
+    return state
+
+
+def _final_evidence(store, state, task):
+    history = read_history(state, store.run_dir / "steps")
+    if (
+        state.approval is None
+        or state.approval.tree != state.tree
+        or open_blocker_ids(state.findings)
+        or not history
+        or history[-1].step_id != state.approval.step_id
+        or history[-1].phase != "OPUS"
+        or history[-1].response.verdict != "APPROVED"
+        or history[-1].facts.review_mode != "FULL"
+        or not history[-1].facts.ok
+        or not history[-1].facts.scope_ok
+        or history[-1].facts.exit_code != 0
+    ):
+        raise RunConflictError(
+            "final validation requires full Opus approval and zero open blockers"
+        )
+    development = [
+        result for result in history if isinstance(result.facts, (RedFacts, CheckFacts))
+    ]
+    for phase in ("RED", "GREEN", "REFACTOR"):
+        if not any(
+            result.phase == phase
+            and result.facts.tree_after == state.trees.get(phase.lower())
+            for result in development
+        ):
+            raise RunConflictError(f"missing accepted {phase} evidence")
+    refs = []
+    for result in development:
+        facts = result.facts
+        if (
+            not facts.ok
+            or not facts.scope_ok
+            or facts.exit_code != 0
+            or facts.test_id != state.test_id
+            or not facts.evidence_refs
+        ):
+            raise RunConflictError("invalid accepted development evidence")
+        if isinstance(facts, CheckFacts) and not (
+            facts.test_frozen
+            and facts.passed
+            and facts.suite_passed
+            and facts.checks_passed
+        ):
+            raise RunConflictError("invalid accepted check evidence")
+        for ref in facts.evidence_refs:
+            path = store.run_dir / ref
+            if not path.is_file() or not path.resolve().is_relative_to(
+                store.run_dir.resolve()
+            ):
+                raise RunConflictError(f"missing evidence: {ref}")
+            refs.append(ref)
+    red = next(result for result in development if result.phase == "RED")
+    _red_failure_report(store.run_dir, red, state.test_id, task)
+    return refs
 
 
 def _run_development(
@@ -935,31 +1174,7 @@ def _green_context(repo, run_dir, state, task):
         raise RunConflictError(
             "GREEN requires an accepted RED result for its current tree"
         )
-    path = directory / "checks/new-test/pytest.json"
-    if _relative(run_dir, path) not in facts.evidence_refs:
-        raise RunConflictError("accepted RED failure evidence is missing")
-    report = PytestReport.model_validate_json(path.read_bytes())
-    matches = [
-        phase
-        for phase in report.failures
-        if phase.node_id == state.test_id
-        and phase.phase == "call"
-        and phase.exception_type == task.expected_red.kind
-        and phase.message is not None
-        and task.expected_red.message_contains in phase.message
-    ]
-    if (
-        report.exit_code != 1
-        or report.node_ids != [state.test_id]
-        or report.collection_errors
-        or not complete_test_reports(report)
-        or len(report.failures) != 1
-        or len(matches) != 1
-        or any(
-            phase.was_xfail or phase.outcome == "skipped" for phase in report.reports
-        )
-    ):
-        raise RunConflictError("accepted RED failure evidence does not match the task")
+    matches = _red_failure_report(run_dir, result, state.test_id, task)
     test_path = state.test_id.split("::", 1)[0]
     if test_path not in task.test_paths:
         raise RunConflictError("accepted test path is outside the task")
@@ -981,6 +1196,45 @@ def _green_context(repo, run_dir, state, task):
         },
     )
     return red, material, facts.evidence_refs
+
+
+def _red_failure_report(run_dir, result, test_id, task):
+    facts = result.facts
+    if (
+        not isinstance(facts, RedFacts)
+        or not facts.expected_failure
+        or facts.passed
+        or facts.added_ids != [test_id]
+        or facts.removed_ids
+        or result.response.verdict != "TEST_WRITTEN"
+    ):
+        raise RunConflictError("invalid accepted RED result")
+    path = run_dir / "steps" / str(result.step_id) / "checks/new-test/pytest.json"
+    if _relative(run_dir, path) not in result.facts.evidence_refs:
+        raise RunConflictError("accepted RED failure evidence is missing")
+    report = PytestReport.model_validate_json(path.read_bytes())
+    matches = [
+        phase
+        for phase in report.failures
+        if phase.node_id == test_id
+        and phase.phase == "call"
+        and phase.exception_type == task.expected_red.kind
+        and phase.message is not None
+        and task.expected_red.message_contains in phase.message
+    ]
+    if (
+        report.exit_code != 1
+        or report.node_ids != [test_id]
+        or report.collection_errors
+        or not complete_test_reports(report)
+        or len(report.failures) != 1
+        or len(matches) != 1
+        or any(
+            phase.was_xfail or phase.outcome == "skipped" for phase in report.reports
+        )
+    ):
+        raise RunConflictError("accepted RED failure evidence does not match the task")
+    return matches
 
 
 def _refactor_context(repo, run_dir, state, task, secrets):
