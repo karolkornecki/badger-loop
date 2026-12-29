@@ -2,7 +2,6 @@ import json
 import os
 import sys
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 
@@ -12,6 +11,7 @@ from badgerloop.context.instructions import collect_instructions
 from badgerloop.context.skills import freeze_skills
 from badgerloop.domain.models import StepRequest, StepResult
 from badgerloop.execution.codex import SUPPORTED_VERSION
+from badgerloop.execution.opencode import SUPPORTED_VERSION as OPENCODE_VERSION
 from badgerloop.execution.process import ProcessRunner
 from badgerloop.storage.state import StateStore
 from badgerloop.validation.evidence import run_baseline
@@ -101,6 +101,44 @@ for event in (
 """
 
 
+OPUS_STAND_IN = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+from uuid import uuid4
+prompt = sys.stdin.read()
+data = json.loads(prompt.split('BEGIN CONTEXT DATA (JSON)\\n')[1].split('\\nEND CONTEXT DATA')[0])
+mode = os.environ['MODE']
+if mode == 'opus-error':
+    sys.exit(7)
+if mode == 'opus-edit':
+    Path('src/email_check.py').write_text('unexpected change')
+blockers = [f for f in data['open_findings'] if f['severity'] in ('MAJOR', 'BLOCKER')]
+reject = mode in ('opus-reject', 'opus-mixed')
+response = {
+    'verdict': 'CHANGES_REQUIRED' if reject else 'APPROVED',
+    'decisions': [
+        {'id': f['id'], 'action': 'KEEP' if reject else 'CLOSE', 'reason': 'Independently reviewed the contract'}
+        for f in blockers
+    ],
+    'new': [],
+}
+if reject and not blockers:
+    response['new'].append({
+        'severity': 'MAJOR', 'path': 'src/email_check.py', 'line': 1,
+        'problem': 'Possible regression', 'evidence': 'Observed', 'suggestion': 'Check input'
+    })
+    if mode == 'opus-mixed':
+        response['new'].append({**response['new'][0], 'problem': 'Independent concern'})
+session = str(uuid4())
+for kind, part in (
+    ('step_start', {'id': 'start', 'type': 'step-start'}),
+    ('text', {'id': 'text', 'type': 'text', 'text': json.dumps(response), 'time': {'start': 1, 'end': 2}}),
+    ('step_finish', {'id': 'finish', 'type': 'step-finish', 'reason': 'stop', 'tokens': {'input': 2, 'output': 1, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}}}),
+):
+    print(json.dumps({'type': kind, 'timestamp': 1, 'sessionID': session, 'part': part | {'sessionID': session, 'messageID': 'msg_final'}}), flush=True)
+"""
+
+
 @pytest.fixture
 def project(tmp_path):
     source = tmp_path / "source"
@@ -146,6 +184,9 @@ def project(tmp_path):
     helper = tmp_path / "fake-codex"
     helper.write_text(STAND_IN)
     helper.chmod(0o755)
+    opus_helper = tmp_path / "fake-opencode"
+    opus_helper.write_text(OPUS_STAND_IN)
+    opus_helper.chmod(0o755)
     fixtures = Path(__file__).parents[1] / "fixtures"
     task = load_task(fixtures / "task.yaml")
     config = load_config(
@@ -195,8 +236,10 @@ def project(tmp_path):
     )
     assert baseline.ok
 
-    def run(mode="success", *, refactor=False, astra=False, fix=False):
-        if fix:
+    def run(mode="success", *, refactor=False, astra=False, fix=False, opus=False):
+        if opus:
+            action = controller.run_opus
+        elif fix:
             action = controller.run_fix
         elif astra:
             action = controller.run_astra
@@ -216,9 +259,9 @@ def project(tmp_path):
             execute_agent=runner.run,
             execute_validation=execute_validation,
             agent_env=env | {"MODE": mode},
-            cli_version=SUPPORTED_VERSION,
+            cli_version=OPENCODE_VERSION if opus else SUPPORTED_VERSION,
             max_context_bytes=100_000,
-            executable=str(helper),
+            executable=str(opus_helper if opus else helper),
             skill_manifest=manifest,
         )
 
@@ -544,56 +587,6 @@ def test_astra_edit_is_rejected_without_approval(project):
     assert (store.run_dir / "steps" / str(state.pending) / "failure.json").is_file()
 
 
-def _opus_reject(store, state):
-    request = StepRequest(
-        schema_version=4,
-        run_id=state.run_id,
-        step_id=uuid4(),
-        phase="OPUS",
-        tree_before=state.tree,
-        role="reviewer",
-        model_alias="opus",
-        task_ref="task.json",
-        round=1,
-        review_mode="FULL",
-        diff_ref="full.patch",
-    )
-    finding = {
-        "severity": "MAJOR",
-        "path": "src/email_check.py",
-        "line": 1,
-        "problem": "Possible regression",
-        "evidence": "Observed",
-        "suggestion": "Check input",
-    }
-    result = StepResult(
-        schema_version=4,
-        run_id=state.run_id,
-        step_id=request.step_id,
-        phase=request.phase,
-        tree_before=state.tree,
-        response={
-            "verdict": "CHANGES_REQUIRED",
-            "decisions": [],
-            "new": [finding, {**finding, "problem": "Independent concern"}],
-        },
-        facts={
-            "ok": True,
-            "exit_code": 0,
-            "tree_after": state.tree,
-            "changed_files": [],
-            "scope_ok": True,
-            "review_mode": "FULL",
-        },
-        usage=records(store, state)[-1][1].usage,
-    )
-    with store.locked() as writer:
-        prepared = writer.prepare(request)
-        path = prepared.step_dir / "result.json"
-        path.write_text(result.to_json())
-        return writer.consume(path, current_tree=state.tree)
-
-
 @pytest.mark.parametrize("reviewer", ["ASTRA", "OPUS"])
 def test_rl_22_03_fix_and_independent_dispute_return_to_original_reviewer(
     project, reviewer
@@ -604,7 +597,8 @@ def test_rl_22_03_fix_and_independent_dispute_return_to_original_reviewer(
     if reviewer == "ASTRA":
         before = run("review-mixed", astra=True)
     else:
-        before = _opus_reject(store, run(astra=True))
+        run(astra=True)
+        before = run("opus-mixed", opus=True)
     assert before.phase == f"{reviewer}_FIX" and len(before.findings) == 2
 
     state = run("fix-mixed", fix=True)
@@ -675,3 +669,115 @@ def test_rl_22_01_02_invalid_fix_response_rejected_atomically(project, mode):
     assert state.findings == before.findings and state.tree == before.tree
     assert state.history == before.history
     assert (store.run_dir / "steps" / str(state.pending) / "failure.json").is_file()
+
+
+def test_rl_23_01_opus_closes_inherited_dispute_without_another_astra_review(project):
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    for _ in range(2):
+        run("review-reject", astra=True)
+        run("fix-dispute", fix=True)
+    before = run("review-reject", astra=True)
+    assert before.phase == "OPUS" and before.counts.ASTRA == 3
+
+    state = run(opus=True)
+
+    assert state.phase == "VALIDATE" and state.status == "RUNNING"
+    assert state.tree == before.tree == state.approval.tree
+    assert (state.counts.ASTRA, state.counts.OPUS) == (3, 1)
+    request, result = records(store, state)[-1]
+    assert request.phase == "OPUS" and request.review_mode == "FULL"
+    assert request.model_alias == "opus" and request.allowed_files == []
+    assert request.open_findings[0].id == "ASTRA-1-1"
+    assert request.open_findings[0].history[-1].author == "ASTRA"
+    assert state.findings["ASTRA-1-1"].history[-1].author == "OPUS"
+    assert state.findings["ASTRA-1-1"].history[-1].action == "CLOSE"
+    assert state.approval.step_id == result.step_id
+    assert state.cli_versions == {
+        "codex": SUPPORTED_VERSION,
+        "opencode": OPENCODE_VERSION,
+    }
+    directory = store.run_dir / "steps" / str(request.step_id)
+    assert "return bool(value)" in (directory / "full.patch").read_text()
+    assert (directory / "raw.json").is_file()
+    assert run(opus=True) == state
+
+
+def test_rl_23_02_fix_returns_to_opus_and_approval_binds_new_tree(project):
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    astra = run(astra=True)
+    rejected = run("opus-reject", opus=True)
+    assert rejected.phase == "OPUS_FIX" and rejected.approval is None
+    fixed = run("fix-mixed", fix=True)
+    assert fixed.phase == "OPUS" and fixed.tree != rejected.tree
+    assert fixed.counts.ASTRA == astra.counts.ASTRA == 1
+    assert fixed.counts.OPUS == rejected.counts.OPUS == 1
+    assert fixed.approval is None
+
+    approved = run(opus=True)
+
+    assert approved.phase == "VALIDATE"
+    assert approved.approval.tree == fixed.tree
+    assert (approved.counts.ASTRA, approved.counts.OPUS) == (1, 2)
+    assert [request.phase for request, _ in records(store, approved)][-3:] == [
+        "OPUS",
+        "OPUS_FIX",
+        "OPUS",
+    ]
+    request, result = records(store, approved)[-1]
+    assert request.round == 2 and result.facts.review_mode == "FULL"
+    assert approved.findings["OPUS-1-1"].history[-1].action == "CLOSE"
+    assert (
+        b'return value != ""'
+        in (store.run_dir / "steps" / str(request.step_id) / "full.patch").read_bytes()
+    )
+
+
+def test_rl_23_03_third_opus_rejection_stops_without_an_unreviewed_fix(project):
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    run(astra=True)
+    for number in (1, 2):
+        rejected = run("opus-reject", opus=True)
+        assert rejected.phase == "OPUS_FIX" and rejected.counts.OPUS == number
+        fixed = run("fix-dispute", fix=True)
+        assert fixed.phase == "OPUS" and fixed.counts.OPUS == number
+
+    state = run("opus-reject", opus=True)
+
+    assert state.status == "NEEDS_HUMAN_ATTENTION" and state.phase == "OPUS"
+    assert (state.counts.ASTRA, state.counts.OPUS) == (1, 3)
+    assert state.approval is None and state.pending is None
+    assert [request.phase for request, _ in records(store, state)][-5:] == [
+        "OPUS",
+        "OPUS_FIX",
+        "OPUS",
+        "OPUS_FIX",
+        "OPUS",
+    ]
+    assert run(opus=True) == state
+    assert run(fix=True) == state
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "reason"),
+    [
+        ("opus-edit", "RECOVERY_REQUIRED", "REVIEW_FAILED"),
+        ("opus-error", "FAILED", "OPENCODE_FAILED"),
+    ],
+)
+def test_opus_failure_cannot_grant_approval(project, mode, status, reason):
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    before = run(astra=True)
+    state = run(mode, opus=True)
+    assert state.status == status and state.stop_reason == reason
+    assert state.tree == before.tree and state.approval is None
+    assert state.counts.OPUS == 1
+    assert (store.run_dir / "steps" / str(state.pending) / "failure.json").is_file()
+    assert run(opus=True) == state
