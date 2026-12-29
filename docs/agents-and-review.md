@@ -9,17 +9,18 @@
 
 Build argv without a shell and set an explicit cwd and a minimal environment. Pass the prompt through stdin or a file. Keep stderr and stdout separate and drain both without blocking. Measure output size in bytes. If a stream exceeds the limit, stop the process safely and reject the truncated response as incomplete. Close input after sending the data. Start the invocation in a new process group. On cancellation or timeout, send a termination signal, wait at most 5 seconds, then stop any remaining descendants. Record the reason, exit code, and available usage data. Use the smaller of the step limit and the remaining run time as the timeout.
 
-Record the CLI version, expected event format, anonymized success and failure samples, and the confirmed model in the compatibility matrix. The prototype environment was checked against the help output for codex-cli 0.172.0-alpha.2. OpenCode was absent from that environment. Verify the example invocations below against the pinned versions. An unrecognized format stops the adapter.
+Record the CLI version, expected event format, anonymized success and failure samples, and the confirmed model in the compatibility matrix. The prototype environment was checked against the help output for codex-cli 0.172.0-alpha.2. RL-16 pins codex-cli 0.180.0 after checking its installed help output. The [offline Codex contract fixtures](../tests/fixtures/codex/0.180.0/README.md) document their provenance and verification limits. OpenCode was absent from the prototype environment. An unrecognized format stops the adapter.
 
 ### Codex
 
 ```bash
-codex exec --ephemeral --model "$MODEL_ID" --cd "$WORKSPACE" \
+codex -a never exec --ephemeral --ignore-user-config --no-subagents \
+  --no-read-memories --web-search disabled --model "$MODEL_ID" --cd "$WORKSPACE" \
   --sandbox "$SANDBOX" --json --output-schema "$ROLE_SCHEMA" \
   --output-last-message "$RAW_RESULT" - < "$PROMPT" > "$EVENTS" 2> "$STDERR_LOG"
 ```
 
-The controller selects workspace-write for SOL roles and read-only for Astra. Paths in the example above are absolute. The trusted CLI layer writes the final file in a private staging directory. Keep state inaccessible to the agent. Use JSONL to verify completion and usage. Read the final object from the output-last-message file and verify the exit code, absence of an error, session ID, and model match if the transport exposes it. If the CLI cannot confirm identity, require a controlled profile without fallback and a contract test. Report only confirmations you actually obtained.
+The controller selects workspace-write for SOL roles and read-only for Astra. Paths in the example above are absolute. The trusted CLI layer writes the final file in a fresh private staging directory. The controller supplies an approved executor that excludes run state from the agent environment and exposes the working copy and invocation staging files. Use JSONL to verify completion and usage. Read the final object from the output-last-message file and verify the exit code, absence of an error, session ID, and model match if the transport exposes it. If the CLI cannot confirm identity, require a controlled profile without fallback and a contract test. Report only confirmations you actually obtained.
 
 ### OpenCode
 
