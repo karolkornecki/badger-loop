@@ -88,6 +88,53 @@ class Baseline:
         return "PASSED" if self.ok else "FAILED"
 
 
+@dataclass(frozen=True)
+class PytestEvidence:
+    command: CommandEvidence
+    report: PytestReport | None
+
+    @property
+    def reliable(self) -> bool:
+        return (
+            self.report is not None
+            and self.command.reason == "exited"
+            and self.report.exit_code == self.command.exit_code
+        )
+
+
+def run_pytest(
+    argv: Sequence[str],
+    tree: str,
+    evidence_dir: Path,
+    execute: Callable[[Sequence[str]], RawRun],
+    *,
+    redact_values: Sequence[str] = (),
+) -> PytestEvidence:
+    """Capture one invocation in a fresh private evidence directory."""
+    evidence_dir = evidence_dir.resolve()
+    evidence_dir.mkdir(mode=0o700)
+    report_path = evidence_dir / "pytest.json"
+    command = [
+        *argv,
+        "-p",
+        "badgerloop.validation.pytest_plugin",
+        "-p",
+        "no:cacheprovider",
+        f"--badgerloop-report={report_path}",
+    ]
+    command_evidence = _execute(command, tree, evidence_dir, execute, redact_values)
+    try:
+        report = PytestReport.model_validate_json(report_path.read_bytes())
+    except (OSError, ValidationError):
+        report = None
+    (evidence_dir / "command.json").write_text(
+        json.dumps(_command_record(command_evidence), sort_keys=True, default=str)
+        + "\n",
+        encoding="utf-8",
+    )
+    return PytestEvidence(command_evidence, report)
+
+
 def run_baseline(
     repo: Path,
     revision: str,
@@ -107,21 +154,11 @@ def run_baseline(
     evidence_dir = evidence_dir.resolve()
     if evidence_dir.is_relative_to(repo.resolve()):
         raise ValueError("evidence directory must be outside the workspace")
-    evidence_dir.mkdir(mode=0o700)
+    observation = run_pytest(
+        argv, tree, evidence_dir, execute, redact_values=redact_values
+    )
+    command_evidence, report = observation.command, observation.report
     report_path = evidence_dir / "pytest.json"
-    command = [
-        *argv,
-        "-p",
-        "badgerloop.validation.pytest_plugin",
-        "-p",
-        "no:cacheprovider",
-        f"--badgerloop-report={report_path}",
-    ]
-    command_evidence = _execute(command, tree, evidence_dir, execute, redact_values)
-    try:
-        report = PytestReport.model_validate_json(report_path.read_bytes())
-    except (OSError, ValidationError):
-        report = None
     if report is None or report.exit_code != command_evidence.exit_code:
         failure = "incomplete_evidence"
     elif (
@@ -132,7 +169,7 @@ def run_baseline(
         failure = "no_tests_collected"
     elif not command_evidence.ok or report.collection_errors:
         failure = "baseline_failed"
-    elif not _complete(report):
+    elif not complete_test_reports(report):
         failure = "incomplete_evidence"
     elif any(phase.outcome != "passed" or phase.was_xfail for phase in report.reports):
         failure = "baseline_failed"
@@ -195,7 +232,7 @@ def _command_record(command: CommandEvidence) -> dict:
     return asdict(command) | {"status": "PASSED" if command.ok else "FAILED"}
 
 
-def _complete(report: PytestReport) -> bool:
+def complete_test_reports(report: PytestReport) -> bool:
     nodes = set(report.node_ids)
     if not nodes or len(nodes) != len(report.node_ids):
         return False

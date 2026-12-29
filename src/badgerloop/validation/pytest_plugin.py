@@ -9,6 +9,17 @@ import pytest
 
 def pytest_addoption(parser):
     parser.addoption("--badgerloop-report", type=Path, required=True)
+    parser.addoption("--badgerloop-node-id", default=None)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    node_id = config.getoption("--badgerloop-node-id")
+    if node_id is not None:
+        selected = [item for item in items if item.nodeid == node_id]
+        deselected = [item for item in items if item.nodeid != node_id]
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
 
 
 def pytest_configure(config):
