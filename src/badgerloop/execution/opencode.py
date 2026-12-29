@@ -1,0 +1,374 @@
+"""Adapter for the pinned OpenCode non-interactive JSONL contract."""
+
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from badgerloop.config import ModelTargets
+from badgerloop.context.build import PromptBundle
+from badgerloop.domain.models import (
+    ReviewResponse,
+    StepRequest,
+    StepUsage,
+    _read_json,
+    validate_agent_response,
+)
+from badgerloop.execution._layout import separate_directories
+from badgerloop.execution.process import RawRun
+from badgerloop.prompts import TEMPLATES
+
+SUPPORTED_VERSION = "1.19.6"
+REVIEWER = "badgerloop-reviewer"
+
+
+class OpenCodeError(RuntimeError):
+    """The invocation cannot produce an accepted Opus review."""
+
+    def __init__(self, message: str, *, raw: RawRun | None = None):
+        super().__init__(message)
+        self.raw = raw
+
+
+@dataclass(frozen=True)
+class OpenCodeResult:
+    response: ReviewResponse
+    usage: StepUsage
+    session_id: str
+    message_id: str
+    requested_model: str
+    raw: RawRun
+    final_text: str
+    confirmed_model: str | None = None
+
+
+def normalize_opencode(
+    model_id: str, raw: RawRun, *, cli_version: str
+) -> OpenCodeResult:
+    """Accept only the final completed assistant message of one session."""
+    try:
+        _check_version(cli_version)
+        if not raw.ok:
+            raise OpenCodeError(
+                f"OpenCode process failed ({raw.reason}, exit {raw.exit_code})"
+            )
+        if b"falling back to default agent" in raw.stderr.lower():
+            raise OpenCodeError("OpenCode fell back to the default agent")
+        session_id, message_id, text, usage = _read_events(raw)
+        try:
+            response = validate_agent_response("OPUS", text)
+        except ValueError as error:
+            raise OpenCodeError("invalid OpenCode final review response") from error
+    except OpenCodeError as error:
+        error.raw = raw
+        raise
+    return OpenCodeResult(response, usage, session_id, message_id, model_id, raw, text)
+
+
+def _check_version(cli_version: str) -> None:
+    if cli_version != SUPPORTED_VERSION:
+        raise OpenCodeError(f"unsupported OpenCode CLI version: {cli_version}")
+
+
+def _read_events(raw: RawRun) -> tuple[str, str, str, StepUsage]:
+    try:
+        lines = raw.stdout.decode("utf-8").split("\n")
+    except UnicodeError as error:
+        raise OpenCodeError("invalid UTF-8 in OpenCode event stream") from error
+    if lines and lines[-1] == "":
+        lines.pop()
+    session_id = None
+    active_message = None
+    final_message = None
+    messages: dict[str, list[str]] = {}
+    part_ids = set()
+    tool_messages = set()
+    continued_messages = set()
+    usage_parts = []
+    for line in lines:
+        try:
+            event = _read_json(line)
+        except ValueError as error:
+            raise OpenCodeError("invalid JSON in OpenCode event stream") from error
+        if not isinstance(event, dict):
+            raise OpenCodeError("expected an OpenCode event object")
+        kind = event.get("type")
+        if kind == "error":
+            raise OpenCodeError("OpenCode reported a session error")
+        if final_message is not None:
+            raise OpenCodeError("unexpected event after final OpenCode response")
+        event_session = _identifier(event, "sessionID")
+        if session_id is None:
+            session_id = event_session
+        elif event_session != session_id:
+            raise OpenCodeError("OpenCode event belongs to a different session")
+        part = event.get("part")
+        part_types = {
+            "step_start": "step-start",
+            "step_finish": "step-finish",
+            "text": "text",
+            "reasoning": "reasoning",
+            "tool_use": "tool",
+        }
+        if (
+            not isinstance(kind, str)
+            or kind not in part_types
+            or not isinstance(part, dict)
+            or part.get("type") != part_types[kind]
+        ):
+            raise OpenCodeError("unrecognized OpenCode event or part type")
+        if part.get("sessionID") != session_id:
+            raise OpenCodeError("OpenCode part belongs to a different session")
+        message_id = _identifier(part, "messageID")
+        part_id = _identifier(part, "id")
+        if part_id in part_ids:
+            raise OpenCodeError("duplicate OpenCode part ID")
+        part_ids.add(part_id)
+
+        if kind == "tool_use":
+            state = part.get("state")
+            if not isinstance(state, dict) or state.get("status") not in (
+                "completed",
+                "error",
+            ):
+                raise OpenCodeError("invalid OpenCode tool completion")
+            if active_message is not None and message_id != active_message:
+                raise OpenCodeError("OpenCode tool belongs to a different message")
+            tool_messages.add(message_id)
+            metadata = part.get("metadata")
+            if (
+                not isinstance(metadata, dict)
+                or metadata.get("providerExecuted") is not True
+            ):
+                continued_messages.add(message_id)
+            continue
+        if kind == "step_start":
+            if active_message is not None:
+                raise OpenCodeError("overlapping OpenCode steps")
+            active_message = message_id
+            messages.setdefault(message_id, [])
+            continue
+        if active_message != message_id:
+            raise OpenCodeError(
+                "OpenCode part belongs to a different or inactive message"
+            )
+        if kind in ("text", "reasoning"):
+            time = part.get("time")
+            if (
+                not isinstance(time, dict)
+                or type(time.get("end")) is not int
+                or time["end"] <= 0
+                or not isinstance(part.get("text"), str)
+            ):
+                raise OpenCodeError("incomplete OpenCode text part")
+            if kind == "text":
+                messages[message_id].append(part["text"])
+            continue
+        usage_parts.append(part.get("tokens"))
+        reason = part.get("reason")
+        if reason == "stop" and message_id not in continued_messages:
+            final_message = message_id
+        elif reason not in ("stop", "tool-calls", "unknown"):
+            raise OpenCodeError("OpenCode step did not finish normally")
+        active_message = None
+    if (
+        session_id is None
+        or final_message is None
+        or active_message is not None
+        or not tool_messages.issubset(messages)
+    ):
+        raise OpenCodeError("missing unambiguous final OpenCode completion")
+    text = "".join(messages[final_message])
+    if not text.strip():
+        raise OpenCodeError("empty OpenCode final assistant message")
+    return session_id, final_message, text, _usage(usage_parts, raw.elapsed_ms)
+
+
+def _identifier(data: dict, key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise OpenCodeError(f"missing OpenCode {key}")
+    return value
+
+
+def _usage(parts: list, elapsed_ms: int) -> StepUsage:
+    counts = {name: [] for name in ("input", "output", "reasoning", "read", "write")}
+    for tokens in parts:
+        if tokens is None:
+            tokens = {}
+        if not isinstance(tokens, dict):
+            raise OpenCodeError("invalid OpenCode token data")
+        cache = tokens.get("cache", {})
+        if not isinstance(cache, dict):
+            raise OpenCodeError("invalid OpenCode cache token data")
+        for name, values in counts.items():
+            value = (cache if name in ("read", "write") else tokens).get(name)
+            if value is not None and (type(value) is not int or value < 0):
+                raise OpenCodeError(f"invalid OpenCode token count: {name}")
+            values.append(value)
+
+    def total(*names):
+        values = [value for name in names for value in counts[name]]
+        return None if any(value is None for value in values) else sum(values)
+
+    input_total = total("input", "read", "write")
+    output_total = total("output", "reasoning")
+    return StepUsage(
+        input_total=input_total,
+        cache_read=total("read"),
+        cache_write=total("write"),
+        output_total=output_total,
+        reasoning_subset=total("reasoning"),
+        elapsed_ms=elapsed_ms,
+        complete=input_total is not None and output_total is not None,
+    )
+
+
+def _model_id(request: StepRequest, models: ModelTargets) -> str:
+    target = models.opus
+    if (
+        request.phase != "OPUS"
+        or request.model_alias != "opus"
+        or target.harness != "opencode"
+    ):
+        raise OpenCodeError("OpenCode requires the configured Opus review role")
+    if request.review_mode != "FULL" or request.allowed_files:
+        raise OpenCodeError("Opus requires a full, read-only review")
+    if target.agent != REVIEWER:
+        raise OpenCodeError(f"Opus requires the {REVIEWER} agent")
+    provider, separator, model = target.model_id.partition("/")
+    if not separator or not provider.strip() or not model.strip():
+        raise OpenCodeError("OpenCode requires a provider/model ID")
+    return target.model_id
+
+
+def build_argv(
+    request: StepRequest,
+    models: ModelTargets,
+    workspace: Path,
+    *,
+    executable: str = "opencode",
+) -> tuple[str, ...]:
+    """Use a fresh noninteractive local run with explicit model and reviewer."""
+    return (
+        executable,
+        "run",
+        "--pure",
+        "--model",
+        _model_id(request, models),
+        "--agent",
+        REVIEWER,
+        "--format",
+        "json",
+        "--dir",
+        str(workspace.resolve()),
+        "--title",
+        "BadgerLoop Opus review",
+    )
+
+
+def _review_environment(
+    env: Mapping[str, str], staging: Path, model_id: str
+) -> dict[str, str]:
+    # The pinned v1 config applies the last matching permission rule. Start with
+    # deny-all and opt in only to read-only workspace discovery tools.
+    permission = {
+        "*": "deny",
+        "read": "allow",
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "edit": "deny",
+        "bash": "deny",
+        "task": "deny",
+        "external_directory": "deny",
+    }
+    config = {
+        "model": model_id,
+        "default_agent": REVIEWER,
+        "enabled_providers": [model_id.partition("/")[0]],
+        "autoupdate": False,
+        "snapshot": False,
+        "share": "disabled",
+        "formatter": False,
+        "lsp": False,
+        "permission": permission,
+        "agent": {
+            REVIEWER: {"mode": "primary", "model": model_id, "permission": permission}
+        },
+    }
+    # Carry only explicitly supplied credentials and ordinary process environment;
+    # OpenCode configuration and session paths come from this invocation.
+    result = {
+        key: value
+        for key, value in env.items()
+        if not key.startswith("OPENCODE_")
+        or key in ("OPENCODE_AUTH_CONTENT", "OPENCODE_API_KEY")
+    }
+    for key, name in (
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_STATE_HOME", "state"),
+        ("TMPDIR", "tmp"),
+    ):
+        path = staging / name
+        path.mkdir(mode=0o700)
+        result[key] = str(path)
+    result.update(
+        OPENCODE_CONFIG_CONTENT=json.dumps(config),
+        OPENCODE_PERMISSION=json.dumps(permission),
+        OPENCODE_DISABLE_PROJECT_CONFIG="1",
+        OPENCODE_DISABLE_AUTOUPDATE="1",
+        OPENCODE_DISABLE_AUTOCOMPACT="1",
+    )
+    return result
+
+
+def run_opencode(
+    request: StepRequest,
+    models: ModelTargets,
+    prompt: PromptBundle,
+    *,
+    workspace: Path,
+    state_dir: Path,
+    staging_root: Path,
+    execute: Callable[..., RawRun],
+    env: Mapping[str, str],
+    timeout: float,
+    output_bytes_per_stream: int,
+    cli_version: str,
+    executable: str = "opencode",
+    remaining_seconds: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> OpenCodeResult:
+    """Execute through an approved boundary with a read-only working copy.
+
+    The executor exposes the invocation staging directory and source files while
+    excluding controller state. Provider credentials are explicitly supplied in env.
+    """
+    model_id = _model_id(request, models)
+    _check_version(cli_version)
+    if prompt.phase != "OPUS" or prompt.template_version != TEMPLATES["OPUS"].version:
+        raise OpenCodeError("prompt does not match the Opus phase and version")
+    try:
+        workspace, _, staging_root = separate_directories(
+            workspace, state_dir, staging_root
+        )
+    except ValueError as error:
+        raise OpenCodeError(f"OpenCode {error}") from error
+    with TemporaryDirectory(prefix="opencode-", dir=staging_root) as directory:
+        approved_env = _review_environment(env, Path(directory), model_id)
+        raw = execute(
+            build_argv(request, models, workspace, executable=executable),
+            cwd=workspace,
+            env=approved_env,
+            stdin=prompt.text.encode("utf-8"),
+            timeout=timeout,
+            output_bytes_per_stream=output_bytes_per_stream,
+            remaining_seconds=remaining_seconds,
+            cancelled=cancelled,
+        )
+        return normalize_opencode(model_id, raw, cli_version=cli_version)

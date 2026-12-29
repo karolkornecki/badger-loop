@@ -9,7 +9,7 @@
 
 Build argv without a shell and set an explicit cwd and a minimal environment. Pass the prompt through stdin or a file. Keep stderr and stdout separate and drain both without blocking. Measure output size in bytes. If a stream exceeds the limit, stop the process safely and reject the truncated response as incomplete. Close input after sending the data. Start the invocation in a new process group. On cancellation or timeout, send a termination signal, wait at most 5 seconds, then stop any remaining descendants. Record the reason, exit code, and available usage data. Use the smaller of the step limit and the remaining run time as the timeout.
 
-Record the CLI version, expected event format, anonymized success and failure samples, and the confirmed model in the compatibility matrix. The prototype environment was checked against the help output for codex-cli 0.172.0-alpha.2. RL-16 pins codex-cli 0.180.0 after checking its installed help output. The [offline Codex contract fixtures](../tests/fixtures/codex/0.180.0/README.md) document their provenance and verification limits. OpenCode was absent from the prototype environment. An unrecognized format stops the adapter.
+Record the CLI version, expected event format, anonymized success and failure samples, and the confirmed model in the compatibility matrix. The prototype environment was checked against the help output for codex-cli 0.172.0-alpha.2. RL-16 pins codex-cli 0.180.0 after checking its installed help output. The [offline Codex contract fixtures](../tests/fixtures/codex/0.180.0/README.md) document their provenance and verification limits. OpenCode was absent from the prototype environment. RL-17 pins OpenCode 1.19.6 after checking its installed help, tagged event emitter and resolved reviewer configuration. The [offline OpenCode contract fixtures](../tests/fixtures/opencode/1.19.6/README.md) document their provenance and verification limits. An unrecognized format stops the adapter.
 
 ### Codex
 
@@ -25,15 +25,14 @@ The controller selects workspace-write for SOL roles and read-only for Astra. Pa
 ### OpenCode
 
 ```bash
-opencode run --model "$OPUS_MODEL" --agent badgerloop-reviewer \
-  --format json --file "$REVIEW_CONTEXT" \
-  "Read the attached review request. Return one JSON object matching the supplied review contract." \
-  > "$EVENTS" 2> "$STDERR_LOG"
+opencode run --pure --model "$OPUS_MODEL" --agent badgerloop-reviewer \
+  --format json --dir "$WORKSPACE" --title "BadgerLoop Opus review" \
+  < "$REVIEW_CONTEXT" > "$EVENTS" 2> "$STDERR_LOG"
 ```
 
-Run in a read-only directory. Configure badgerloop-reviewer as a directly invocable agent and disallow edits, command execution, launching agents, and reading outside directories other than explicitly supplied material. Provide the full diff and sufficient context. Verify the adapter rules against a working CLI version. Treat event names as version-specific until verified.
+Run through an approved executor with a read-only workspace and a private invocation configuration and data directory. Configure badgerloop-reviewer as a primary agent with deny-by-default permissions and workspace read access. Supply the entire prepared prompt through stdin. In OpenCode 1.19.6, file attachments use the read tool, which can truncate long content. The supplied model and primary agent are explicit, and automatic tool approvals are disabled.
 
-Read events in order, match session and response IDs, and distinguish text deltas from complete fragments. Ignore tool messages and assemble only the final assistant message. Require a documented completion event and one valid JSON object. Reject approval when there is an error, an ambiguous response, an unrelated session, or no completion event. Parse the event stream and JSON without a regular expression that selects the last braces. Releasing the adapter requires a recorded example from the actual CLI version.
+Read completed text parts in event order, match session and message IDs, and assemble only the final assistant message. The pinned JSONL emitter sends a completed text part when its end time is present. A final step-finish with reason stop and successful process exit is required. Ignore tool content when determining the verdict and require one valid JSON object. Reject approval when there is an error, an ambiguous response, an unrelated session, or no completion event. Parse the event stream and JSON without a regular expression that selects the last braces. Releasing the adapter requires a recorded example from the actual CLI version.
 
 ### Minimum instructions by role
 

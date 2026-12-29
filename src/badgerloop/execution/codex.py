@@ -19,6 +19,7 @@ from badgerloop.domain.models import (
     export_role_schemas,
     validate_agent_response,
 )
+from badgerloop.execution._layout import separate_directories
 from badgerloop.execution.process import RawRun
 from badgerloop.prompts import TEMPLATES
 
@@ -260,9 +261,12 @@ def run_codex(
     template = TEMPLATES[request.phase]
     if prompt.phase != request.phase or prompt.template_version != template.version:
         raise CodexError("prompt does not match the requested Codex phase and version")
-    workspace, state_dir, staging_root = _separate_directories(
-        workspace, state_dir, staging_root
-    )
+    try:
+        workspace, state_dir, staging_root = separate_directories(
+            workspace, state_dir, staging_root
+        )
+    except ValueError as error:
+        raise CodexError(f"Codex {error}") from error
     if output_bytes_per_stream <= 0:
         raise CodexError("output byte limit must be positive")
 
@@ -291,28 +295,6 @@ def run_codex(
             error.raw = raw
             raise
         return normalize_codex(request.phase, model_id, raw, final_output)
-
-
-def _separate_directories(
-    workspace: Path, state_dir: Path, staging_root: Path
-) -> tuple[Path, Path, Path]:
-    try:
-        paths = tuple(
-            path.resolve(strict=True) for path in (workspace, state_dir, staging_root)
-        )
-    except OSError as error:
-        raise CodexError(
-            "Codex workspace, state and staging directories must exist"
-        ) from error
-    if not all(path.is_dir() for path in paths):
-        raise CodexError("Codex workspace, state and staging must be directories")
-    for index, first in enumerate(paths):
-        for second in paths[index + 1 :]:
-            if first.is_relative_to(second) or second.is_relative_to(first):
-                raise CodexError(
-                    "Codex workspace, state and staging directories must be disjoint"
-                )
-    return paths
 
 
 def _read_final(path: Path, limit: int) -> bytes | None:
