@@ -296,6 +296,18 @@ def test_verified_refactor_and_fixes_continue_to_the_assigned_reviewer(
     state = RunState(
         run_id=RUN_ID, phase=phase, pending=STEP_ID, tree=GREEN_TREE, test_id=TEST_ID
     )
+    if phase in ("ASTRA_FIX", "OPUS_FIX"):
+        reviewer = phase.removesuffix("_FIX")
+        origin = RunState(
+            run_id=RUN_ID,
+            phase=reviewer,
+            pending=STEP_ID,
+            tree=GREEN_TREE,
+            counts=RunCounts(**{reviewer: 1}),
+        )
+        state.findings = advance(
+            origin, review_result(reviewer, "CHANGES_REQUIRED")
+        ).findings
     result = advance(state, check_result(phase, response))
     assert result.phase == next_phase
     assert result.status == "RUNNING"
@@ -407,3 +419,217 @@ def test_final_validation_without_opus_approval_fails_even_with_passing_checks()
 
     assert result.status == "FAILED"
     assert "final" not in result.trees
+
+
+def test_rl_20_01_review_records_unique_findings_with_origin():
+    state = RunState(
+        run_id=RUN_ID,
+        phase="ASTRA",
+        pending=STEP_ID,
+        tree=GREEN_TREE,
+        counts=RunCounts(ASTRA=1),
+    )
+    receipt = review_result("ASTRA", "CHANGES_REQUIRED")
+    receipt.response.new.append(receipt.response.new[0].model_copy())
+
+    result = advance(state, receipt)
+
+    assert list(result.findings) == ["ASTRA-1-1", "ASTRA-1-2"]
+    for key, finding in result.findings.items():
+        assert (finding.id, finding.author, finding.round, finding.tree) == (
+            key,
+            "ASTRA",
+            1,
+            GREEN_TREE,
+        )
+        assert finding.history == []
+    assert state.findings == {}
+
+
+def ledger_state():
+    state = RunState(
+        run_id=RUN_ID,
+        phase="ASTRA",
+        pending=STEP_ID,
+        tree=GREEN_TREE,
+        counts=RunCounts(ASTRA=1),
+        test_id=TEST_ID,
+    )
+    receipt = review_result("ASTRA", "CHANGES_REQUIRED")
+    receipt.response.new.append(receipt.response.new[0].model_copy())
+    return advance(state, receipt)
+
+
+def next_review(state, phase, verdict, decisions):
+    state = state.model_copy(deep=True)
+    state.phase = phase
+    state.pending = STEP_ID
+    if phase == "ASTRA":
+        state.counts.ASTRA += 1
+    else:
+        state.counts.OPUS += 1
+    receipt = review_result(phase)
+    payload = json.loads(receipt.to_json())
+    payload["response"] = {"verdict": verdict, "decisions": decisions, "new": []}
+    return advance(state, StepResult.from_json(json.dumps(payload)))
+
+
+def decision(key, action="CLOSE"):
+    return {"id": key, "action": action, "reason": "Verified the behavior."}
+
+
+def test_rl_20_02_advisory_findings_survive_approval():
+    state = RunState(
+        run_id=RUN_ID,
+        phase="ASTRA",
+        pending=STEP_ID,
+        tree=GREEN_TREE,
+        counts=RunCounts(ASTRA=1),
+    )
+    receipt = review_result("ASTRA", "CHANGES_REQUIRED")
+    receipt.response.verdict = "APPROVED"
+    receipt.response.new[0].severity = "MINOR"
+    receipt.response.new.append(
+        receipt.response.new[0].model_copy(update={"severity": "INFO"})
+    )
+
+    result = advance(state, receipt)
+    result = next_review(result, "OPUS", "APPROVED", [])
+
+    assert result.phase == "VALIDATE"
+    assert [finding.severity for finding in result.findings.values()] == [
+        "MINOR",
+        "INFO",
+    ]
+    assert all(
+        finding.suggestion == "Preserve the existing case."
+        for finding in result.findings.values()
+    )
+
+
+def test_rl_20_03_approval_requires_all_blockers_closed():
+    state = ledger_state()
+    with pytest.raises(TransitionError, match="APPROVED"):
+        next_review(
+            state,
+            "ASTRA",
+            "APPROVED",
+            [decision("ASTRA-1-1"), decision("ASTRA-1-2", "KEEP")],
+        )
+
+
+@pytest.mark.parametrize(
+    "decisions",
+    [
+        [decision("ASTRA-1-1")],
+        [decision("ASTRA-1-1"), decision("ASTRA-1-2"), decision("UNKNOWN")],
+        [decision("ASTRA-1-1"), decision("ASTRA-1-1"), decision("ASTRA-1-2")],
+    ],
+)
+def test_rl_20_04_invalid_decision_set_is_atomic(decisions):
+    state = ledger_state()
+    before = state.to_json()
+
+    with pytest.raises(TransitionError, match="IDs"):
+        next_review(state, "ASTRA", "APPROVED", decisions)
+
+    assert state.to_json() == before
+
+
+def fix_ledger(state, answers, **facts):
+    state = state.model_copy(deep=True)
+    state.pending = STEP_ID
+    return advance(
+        state,
+        check_result(
+            state.phase,
+            {
+                "verdict": "RESPONDED",
+                "answers": answers,
+            },
+            **facts,
+        ),
+    )
+
+
+def answer(key, action="DISPUTED"):
+    return {
+        "id": key,
+        "action": action,
+        "reason": "Behavior is expected.",
+        "evidence": "Contract",
+    }
+
+
+def test_rl_20_05_dispute_stays_open_until_reviewer_closes():
+    state = ledger_state()
+    state = fix_ledger(state, [answer("ASTRA-1-1"), answer("ASTRA-1-2")])
+    state = next_review(
+        state,
+        "ASTRA",
+        "CHANGES_REQUIRED",
+        [decision("ASTRA-1-1", "KEEP"), decision("ASTRA-1-2")],
+    )
+    state = fix_ledger(state, [answer("ASTRA-1-1")])
+    state = next_review(state, "ASTRA", "APPROVED", [decision("ASTRA-1-1")])
+
+    assert state.phase == "OPUS"
+    assert [event.action for event in state.findings["ASTRA-1-1"].history] == [
+        "DISPUTED",
+        "KEEP",
+        "DISPUTED",
+        "CLOSE",
+    ]
+    assert RunState.from_json(state.to_json()) == state
+
+
+def test_rl_20_06_opus_takes_over_astra_finding_with_same_id_and_both_authors():
+    state = ledger_state()
+    state = next_review(
+        state,
+        "ASTRA",
+        "CHANGES_REQUIRED",
+        [decision("ASTRA-1-1", "KEEP"), decision("ASTRA-1-2")],
+    )
+    state = next_review(state, "OPUS", "APPROVED", [decision("ASTRA-1-1")])
+
+    restored = RunState.from_json(state.to_json())
+    finding = restored.findings["ASTRA-1-1"]
+    assert finding.author == "ASTRA"
+    assert [
+        (event.author, event.round, event.tree, event.action)
+        for event in finding.history
+    ] == [("ASTRA", 2, GREEN_TREE, "KEEP"), ("OPUS", 1, GREEN_TREE, "CLOSE")]
+    assert finding.id == "ASTRA-1-1"
+    assert restored.phase == "VALIDATE"
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [answer("ASTRA-1-1")],
+        [answer("ASTRA-1-1"), answer("ASTRA-1-2"), answer("UNKNOWN")],
+        [answer("ASTRA-1-1"), answer("ASTRA-1-1"), answer("ASTRA-1-2")],
+    ],
+)
+def test_fix_requires_exact_open_blocker_ids(answers):
+    state = ledger_state()
+    before = state.to_json()
+    with pytest.raises(TransitionError, match="IDs"):
+        fix_ledger(state, answers)
+    assert state.to_json() == before
+
+
+def test_fixed_answer_requires_real_tree_change():
+    with pytest.raises(TransitionError, match="tree change"):
+        fix_ledger(ledger_state(), [answer("ASTRA-1-1", "FIXED"), answer("ASTRA-1-2")])
+
+
+def test_all_blocked_answers_are_preserved_before_stopping():
+    result = fix_ledger(
+        ledger_state(), [answer("ASTRA-1-1", "BLOCKED"), answer("ASTRA-1-2", "BLOCKED")]
+    )
+    assert result.status == "NEEDS_HUMAN_ATTENTION"
+    assert all(
+        finding.history[0].action == "BLOCKED" for finding in result.findings.values()
+    )

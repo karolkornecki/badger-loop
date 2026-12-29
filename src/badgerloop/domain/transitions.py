@@ -1,5 +1,11 @@
 """Pure transitions for the BadgerLoop workflow."""
 
+from badgerloop.domain.findings import (
+    FindingsError,
+    apply_fix,
+    apply_review,
+    open_blocker_ids,
+)
 from badgerloop.domain.models import (
     Approval,
     CheckFacts,
@@ -9,7 +15,6 @@ from badgerloop.domain.models import (
     RedFacts,
     RefactorFacts,
     RefactorResponse,
-    ReviewDecision,
     ReviewFacts,
     ReviewResponse,
     RunState,
@@ -145,13 +150,22 @@ def _apply_checked_step(
     state: RunState, receipt: StepResult, facts: CheckFacts
 ) -> None:
     response = receipt.response
-    if (
-        isinstance(response, FixResponse)
-        and response.answers
-        and all(answer.action == "BLOCKED" for answer in response.answers)
-    ):
-        state.status = "NEEDS_HUMAN_ATTENTION"
-        return
+    if isinstance(response, FixResponse):
+        try:
+            findings = apply_fix(
+                state.findings,
+                response,
+                tree_before=receipt.tree_before,
+                tree_after=facts.tree_after,
+            )
+        except FindingsError as exc:
+            raise TransitionError(str(exc)) from exc
+        if response.answers and all(
+            answer.action == "BLOCKED" for answer in response.answers
+        ):
+            state.findings = findings
+            state.status = "NEEDS_HUMAN_ATTENTION"
+            return
     if not _checks_pass(state, facts):
         state.status = "FAILED"
         return
@@ -167,6 +181,7 @@ def _apply_checked_step(
         else:
             state.status = "FAILED"
     elif isinstance(response, FixResponse):
+        state.findings = findings
         _record_tree(state, str(receipt.step_id), facts.tree_after)
         state.phase = "ASTRA" if receipt.phase == "ASTRA_FIX" else "OPUS"
     elif isinstance(response, ValidationResponse):
@@ -187,10 +202,17 @@ def _apply_review(
     if not 1 <= review_round <= limit:
         raise TransitionError("review requires a reserved round within its limit")
 
-    # The verifier accounts for existing findings before producing review facts.
+    try:
+        state.findings = apply_review(
+            state.findings,
+            response,
+            author="ASTRA" if astra else "OPUS",
+            round_number=review_round,
+            tree=facts.tree_after,
+        )
+    except FindingsError as exc:
+        raise TransitionError(str(exc)) from exc
     if response.verdict == "APPROVED":
-        if any(finding.severity in ("BLOCKER", "MAJOR") for finding in response.new):
-            raise TransitionError("APPROVED cannot introduce a blocking finding")
         if astra:
             state.phase = "OPUS"
         else:
@@ -206,27 +228,11 @@ def _apply_review(
         state.status = "NEEDS_HUMAN_ATTENTION"
 
 
-def _has_open_blockers(state: RunState) -> bool:
-    for finding in state.findings.values():
-        if finding.severity in ("BLOCKER", "MAJOR"):
-            last_decision = next(
-                (
-                    event
-                    for event in reversed(finding.history)
-                    if isinstance(event, ReviewDecision)
-                ),
-                None,
-            )
-            if last_decision is None or last_decision.action != "CLOSE":
-                return True
-    return False
-
-
 def _apply_final_validation(state: RunState, facts: CheckFacts) -> None:
     if (
         state.approval is None
         or state.approval.tree != state.tree
-        or _has_open_blockers(state)
+        or open_blocker_ids(state.findings)
         or not all(
             state.trees.get(stage) for stage in ("base", "red", "green", "refactor")
         )
