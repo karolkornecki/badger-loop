@@ -275,6 +275,9 @@ class GreenGate:
     passed_tests: int = 0
     evidence_refs: tuple[str, ...] = ()
     failed_check: tuple[str, ...] | None = None
+    passed: bool = False
+    suite_passed: bool = False
+    checks_passed: bool = False
 
     @property
     def ok(self) -> bool:
@@ -303,6 +306,7 @@ def verify_green(
     refs = []
     passed_tests = 0
     failed_check = None
+    passed = suite_passed = checks_passed = False
 
     def finish(status, reason):
         result = GreenGate(
@@ -314,6 +318,9 @@ def verify_green(
             passed_tests,
             tuple(refs),
             failed_check,
+            passed,
+            suite_passed,
+            checks_passed,
         )
         (evidence_dir / "green.json").write_text(
             json.dumps(asdict(result), sort_keys=True) + "\n", encoding="utf-8"
@@ -381,6 +388,7 @@ def verify_green(
         or isolated.command.exit_code not in (0, 1)
     ):
         return finish("FAILED", "test_failed")
+    passed = _all_passed(isolated)
     suite = observe("suite", argv)
     if snapshot(repo, revision) != tree:
         return finish("FAILED", "tree_changed")
@@ -391,6 +399,7 @@ def verify_green(
         or len(suite.report.node_ids) != len(expected)
     ):
         return finish("FAILED", "suite_failed")
+    suite_passed = _all_passed(suite)
     suite_phases = [
         phase for phase in suite.report.reports if phase.node_id == red.test_id
     ]
@@ -403,9 +412,9 @@ def verify_green(
         if snapshot(repo, revision) != tree:
             return finish("FAILED", "tree_changed")
         return finish("FAILED", "unstable_test")
-    if not _all_passed(isolated):
+    if not passed:
         return finish("FAILED", "test_failed")
-    if not _all_passed(suite):
+    if not suite_passed:
         return finish("FAILED", "suite_failed")
     passed_tests = suite.report.passed
     for number, check in enumerate(checks, start=1):
@@ -419,4 +428,5 @@ def verify_green(
         if not result.ok:
             failed_check = tuple(result.argv)
             return finish("FAILED", "required_check_failed")
+    checks_passed = True
     return finish("PASSED", "all_checks_passed")
