@@ -102,6 +102,25 @@ class PytestEvidence:
         )
 
 
+def run_command(
+    argv: Sequence[str],
+    tree: str,
+    evidence_dir: Path,
+    execute: Callable[[Sequence[str]], RawRun],
+    *,
+    redact_values: Sequence[str] = (),
+) -> CommandEvidence:
+    """Capture a command and its logs in a fresh private evidence directory."""
+    evidence_dir = evidence_dir.resolve()
+    evidence_dir.mkdir(mode=0o700)
+    result = _execute(argv, tree, evidence_dir, execute, redact_values)
+    (evidence_dir / "command.json").write_text(
+        json.dumps(_command_record(result), sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
+    return result
+
+
 def run_pytest(
     argv: Sequence[str],
     tree: str,
@@ -112,7 +131,6 @@ def run_pytest(
 ) -> PytestEvidence:
     """Capture one invocation in a fresh private evidence directory."""
     evidence_dir = evidence_dir.resolve()
-    evidence_dir.mkdir(mode=0o700)
     report_path = evidence_dir / "pytest.json"
     command = [
         *argv,
@@ -122,16 +140,13 @@ def run_pytest(
         "no:cacheprovider",
         f"--badgerloop-report={report_path}",
     ]
-    command_evidence = _execute(command, tree, evidence_dir, execute, redact_values)
+    command_evidence = run_command(
+        command, tree, evidence_dir, execute, redact_values=redact_values
+    )
     try:
         report = PytestReport.model_validate_json(report_path.read_bytes())
     except (OSError, ValidationError):
         report = None
-    (evidence_dir / "command.json").write_text(
-        json.dumps(_command_record(command_evidence), sort_keys=True, default=str)
-        + "\n",
-        encoding="utf-8",
-    )
     return PytestEvidence(command_evidence, report)
 
 
@@ -181,8 +196,9 @@ def run_baseline(
     if failure is None:
         for number, check in enumerate(checks, start=1):
             directory = evidence_dir / f"check-{number}"
-            directory.mkdir(mode=0o700)
-            result = _execute(check, tree, directory, execute, redact_values)
+            result = run_command(
+                check, tree, directory, execute, redact_values=redact_values
+            )
             check_results.append(result)
             if snapshot(repo, revision) != tree:
                 failure = "tree_changed"
