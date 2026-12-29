@@ -1,0 +1,264 @@
+"""Independent validation gates for the development workflow."""
+
+import ast
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Literal
+
+from badgerloop.config import Task
+from badgerloop.execution.process import RawRun
+from badgerloop.validation.evidence import (
+    Baseline,
+    PytestEvidence,
+    complete_test_reports,
+    run_pytest,
+)
+from badgerloop.workspace._git import run_git
+from badgerloop.workspace.git import changes, snapshot
+from badgerloop.workspace.scope import ScopeError, verify_changes
+
+
+@dataclass(frozen=True)
+class RedGate:
+    status: Literal["PASSED", "FAILED", "NEEDS_HUMAN_ATTENTION"]
+    reason: str
+    tree: str
+    test_id: str | None = None
+    red_tree: str | None = None
+    added_ids: tuple[str, ...] = ()
+    removed_ids: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "PASSED"
+
+
+def verify_red(
+    repo: Path,
+    revision: str,
+    baseline: Baseline,
+    task: Task,
+    argv: Sequence[str],
+    evidence_dir: Path,
+    execute: Callable[[Sequence[str]], RawRun],
+    *,
+    secret_values: Sequence[str] = (),
+) -> RedGate:
+    """Verify the observed RED tree before authorizing GREEN."""
+    tree = snapshot(repo, revision)
+    evidence_dir = evidence_dir.resolve()
+    if evidence_dir.is_relative_to(repo.resolve()):
+        raise ValueError("evidence directory must be outside the workspace")
+    evidence_dir.mkdir(mode=0o700)
+    refs = []
+    added = removed = ()
+    test_id = None
+
+    def finish(status, reason):
+        result = RedGate(
+            status,
+            reason,
+            tree,
+            test_id,
+            tree if status == "PASSED" else None,
+            added,
+            removed,
+            tuple(refs),
+        )
+        (evidence_dir / "red.json").write_text(
+            json.dumps(asdict(result), sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return result
+
+    def observe(name, arguments):
+        result = run_pytest(
+            arguments, tree, evidence_dir / name, execute, redact_values=secret_values
+        )
+        refs.append(f"{name}/command.json")
+        if (evidence_dir / name / "pytest.json").is_file():
+            refs.append(f"{name}/pytest.json")
+        return result
+
+    if not baseline.ok or baseline.report is None:
+        return finish("FAILED", "invalid_baseline")
+    try:
+        verify_changes(
+            repo,
+            baseline.tree,
+            tree,
+            task=task,
+            phase="RED",
+            secret_values=secret_values,
+        )
+    except ScopeError:
+        return finish("FAILED", "scope_violation")
+
+    new_function = _added_test(repo, baseline.tree, tree)
+    if new_function is None:
+        return finish("FAILED", "test_ast_violation")
+
+    collection = observe("collection", [*argv, "--collect-only"])
+    if snapshot(repo, revision) != tree:
+        return finish("FAILED", "tree_changed")
+    if (
+        not collection.reliable
+        or not collection.command.ok
+        or collection.report.collection_errors
+        or collection.report.reports
+    ):
+        return finish("FAILED", "collection_failed")
+    original = set(baseline.report.node_ids)
+    current = set(collection.report.node_ids)
+    added = tuple(sorted(current - original))
+    removed = tuple(sorted(original - current))
+    if len(added) != 1 or removed or len(current) != len(collection.report.node_ids):
+        return finish("FAILED", "invalid_test_count")
+    test_id = added[0]
+    if test_id.split("[", 1)[0] != new_function:
+        return finish("FAILED", "test_ast_violation")
+
+    isolated = observe("new-test", [*argv, f"--badgerloop-node-id={test_id}"])
+    if snapshot(repo, revision) != tree:
+        return finish("FAILED", "tree_changed")
+    if isolated.report is None or isolated.report.node_ids != [test_id]:
+        return finish("FAILED", "incomplete_evidence")
+    passed = _all_passed(isolated)
+    if not passed and not _expected_failure(isolated, test_id, task):
+        return finish("FAILED", "unexpected_failure")
+    suite = observe("suite", argv)
+    if snapshot(repo, revision) != tree:
+        return finish("FAILED", "tree_changed")
+    if (
+        not suite.reliable
+        or set(suite.report.node_ids) != current
+        or not complete_test_reports(suite.report)
+    ):
+        return finish("FAILED", "suite_failed")
+    if [
+        phase for phase in suite.report.reports if phase.node_id == test_id
+    ] != isolated.report.reports:
+        return finish("FAILED", "unstable_test")
+    if passed and not _all_passed(suite):
+        return finish("FAILED", "suite_failed")
+    if not passed and not _expected_failure(suite, test_id, task):
+        return finish("FAILED", "suite_failed")
+    if passed:
+        return finish("NEEDS_HUMAN_ATTENTION", "test_already_passed")
+    return finish("PASSED", "expected_failure")
+
+
+def _all_passed(observation: PytestEvidence) -> bool:
+    report = observation.report
+    return (
+        observation.reliable
+        and observation.command.ok
+        and not report.collection_errors
+        and complete_test_reports(report)
+        and all(
+            phase.outcome == "passed" and not phase.was_xfail
+            for phase in report.reports
+        )
+    )
+
+
+def _expected_failure(observation: PytestEvidence, test_id: str, task: Task) -> bool:
+    report = observation.report
+    if (
+        not observation.reliable
+        or observation.command.exit_code != 1
+        or report.collection_errors
+        or not complete_test_reports(report)
+    ):
+        return False
+    for phase in report.reports:
+        if phase.was_xfail:
+            return False
+        if phase.node_id == test_id and phase.phase == "call":
+            if not (
+                phase.outcome == "failed"
+                and phase.exception_type == task.expected_red.kind
+                and phase.message is not None
+                and task.expected_red.message_contains in phase.message
+            ):
+                return False
+        elif phase.outcome != "passed":
+            return False
+    return test_id in report.node_ids
+
+
+def _added_test(repo: Path, before: str, after: str) -> str | None:
+    """Allow only an added top-level test and imports used by that test."""
+    new_tests = []
+    for change in changes(repo, before, after):
+        if change.status not in ("A", "M") or not change.path.endswith(".py"):
+            return None
+        try:
+            old = ast.parse(
+                run_git(repo, "show", f"{before}:{change.path}")
+                if change.status == "M"
+                else b"",
+                type_comments=True,
+            )
+            new = ast.parse(
+                run_git(repo, "show", f"{after}:{change.path}"), type_comments=True
+            )
+        except (SyntaxError, ValueError):
+            return None
+        if [ast.dump(node) for node in old.type_ignores] != [
+            ast.dump(node) for node in new.type_ignores
+        ]:
+            return None
+        remaining = iter(old.body)
+        expected = next(remaining, None)
+        additions = []
+        for statement in new.body:
+            if expected is not None and ast.dump(statement) == ast.dump(expected):
+                expected = next(remaining, None)
+            else:
+                additions.append(statement)
+        if expected is not None:
+            return None
+        functions = [
+            node
+            for node in additions
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test_")
+        ]
+        imports = [
+            node for node in additions if isinstance(node, (ast.Import, ast.ImportFrom))
+        ]
+        if len(functions) != 1 or len(additions) != len(imports) + 1:
+            return None
+        function = functions[0]
+        if not _safe_imports(old, function, imports):
+            return None
+        new_tests.append(f"{change.path}::{function.name}")
+    return new_tests[0] if len(new_tests) == 1 else None
+
+
+def _safe_imports(old: ast.Module, function: ast.AST, imports: list) -> bool:
+    used = {
+        node.id
+        for node in ast.walk(function)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    existing = {node.id for node in ast.walk(old) if isinstance(node, ast.Name)}
+    for node in ast.walk(old):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            existing.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            existing.update(
+                alias.asname or alias.name.split(".")[0] for alias in node.names
+            )
+    for node in imports:
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            return False
+        for alias in node.names:
+            name = alias.asname or alias.name.split(".")[0]
+            if name == "*" or name in existing or name not in used:
+                return False
+            existing.add(name)
+    return True
