@@ -284,6 +284,25 @@ class GreenGate:
         return self.status == "PASSED"
 
 
+@dataclass(frozen=True)
+class RefactorGate:
+    status: Literal["PASSED", "FAILED"]
+    reason: str
+    tree: str
+    test_id: str | None
+    refactor_tree: str | None = None
+    passed_tests: int = 0
+    evidence_refs: tuple[str, ...] = ()
+    failed_check: tuple[str, ...] | None = None
+    passed: bool = False
+    suite_passed: bool = False
+    checks_passed: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "PASSED"
+
+
 def verify_green(
     repo: Path,
     revision: str,
@@ -298,6 +317,71 @@ def verify_green(
     secret_values: Sequence[str] = (),
 ) -> GreenGate:
     """Authorize GREEN only for a verified, passing production change."""
+    return _verify_regression(
+        repo,
+        revision,
+        baseline,
+        red.red_tree if red.ok else None,
+        red.test_id,
+        task,
+        argv,
+        evidence_dir,
+        execute,
+        phase="GREEN",
+        checks=checks,
+        secret_values=secret_values,
+    )
+
+
+def verify_refactor(
+    repo: Path,
+    revision: str,
+    baseline: Baseline,
+    green_tree: str,
+    test_id: str,
+    task: Task,
+    argv: Sequence[str],
+    evidence_dir: Path,
+    execute: Callable[[Sequence[str]], RawRun],
+    *,
+    verdict: Literal["REFACTORED", "NO_CHANGE"],
+    checks: Sequence[Sequence[str]] = (),
+    secret_values: Sequence[str] = (),
+) -> RefactorGate:
+    """Verify behavior and the claimed change relative to accepted GREEN."""
+    return _verify_regression(
+        repo,
+        revision,
+        baseline,
+        green_tree,
+        test_id,
+        task,
+        argv,
+        evidence_dir,
+        execute,
+        phase="REFACTOR",
+        verdict=verdict,
+        checks=checks,
+        secret_values=secret_values,
+    )
+
+
+def _verify_regression(
+    repo: Path,
+    revision: str,
+    baseline: Baseline,
+    before: str | None,
+    test_id: str | None,
+    task: Task,
+    argv: Sequence[str],
+    evidence_dir: Path,
+    execute: Callable[[Sequence[str]], RawRun],
+    *,
+    phase: Literal["GREEN", "REFACTOR"],
+    verdict: Literal["REFACTORED", "NO_CHANGE"] | None = None,
+    checks: Sequence[Sequence[str]] = (),
+    secret_values: Sequence[str] = (),
+) -> GreenGate | RefactorGate:
     tree = snapshot(repo, revision)
     evidence_dir = evidence_dir.resolve()
     if evidence_dir.is_relative_to(repo.resolve()):
@@ -309,11 +393,12 @@ def verify_green(
     passed = suite_passed = checks_passed = False
 
     def finish(status, reason):
-        result = GreenGate(
+        gate_type = GreenGate if phase == "GREEN" else RefactorGate
+        result = gate_type(
             status,
             reason,
             tree,
-            red.test_id,
+            test_id,
             tree if status == "PASSED" else None,
             passed_tests,
             tuple(refs),
@@ -322,7 +407,7 @@ def verify_green(
             suite_passed,
             checks_passed,
         )
-        (evidence_dir / "green.json").write_text(
+        (evidence_dir / f"{phase.lower()}.json").write_text(
             json.dumps(asdict(result), sort_keys=True) + "\n", encoding="utf-8"
         )
         return result
@@ -336,33 +421,28 @@ def verify_green(
             refs.append(f"{name}/pytest.json")
         return result
 
-    if (
-        not baseline.ok
-        or baseline.report is None
-        or not red.ok
-        or red.red_tree is None
-        or red.test_id is None
-    ):
-        return finish("FAILED", "invalid_red")
-    if tree == red.red_tree:
+    if not baseline.ok or baseline.report is None or before is None or test_id is None:
+        return finish("FAILED", "invalid_red" if phase == "GREEN" else "invalid_green")
+    if phase == "GREEN" and tree == before:
         return finish("FAILED", "no_production_change")
-    if any(
-        change.path in task.test_paths for change in changes(repo, red.red_tree, tree)
-    ):
+    if any(change.path in task.test_paths for change in changes(repo, before, tree)):
         return finish("FAILED", "test_changed")
     try:
         verify_changes(
             repo,
-            red.red_tree,
+            before,
             tree,
             task=task,
-            phase="GREEN",
+            phase=phase,
             secret_values=secret_values,
         )
     except ScopeError:
         return finish("FAILED", "scope_violation")
 
-    expected = set(baseline.report.node_ids) | {red.test_id}
+    if phase == "REFACTOR" and (tree != before) != (verdict == "REFACTORED"):
+        return finish("FAILED", "verdict_mismatch")
+
+    expected = set(baseline.report.node_ids) | {test_id}
     collection = observe("collection", [*argv, "--collect-only"])
     if snapshot(repo, revision) != tree:
         return finish("FAILED", "tree_changed")
@@ -378,12 +458,12 @@ def verify_green(
     ) != len(expected):
         return finish("FAILED", "collection_changed")
 
-    isolated = observe("new-test", [*argv, f"--badgerloop-node-id={red.test_id}"])
+    isolated = observe("new-test", [*argv, f"--badgerloop-node-id={test_id}"])
     if snapshot(repo, revision) != tree:
         return finish("FAILED", "tree_changed")
     if (
         not isolated.reliable
-        or isolated.report.node_ids != [red.test_id]
+        or isolated.report.node_ids != [test_id]
         or isolated.report.collection_errors
         or isolated.command.exit_code not in (0, 1)
     ):
@@ -400,15 +480,13 @@ def verify_green(
     ):
         return finish("FAILED", "suite_failed")
     suite_passed = _all_passed(suite)
-    suite_phases = [
-        phase for phase in suite.report.reports if phase.node_id == red.test_id
-    ]
+    suite_phases = [phase for phase in suite.report.reports if phase.node_id == test_id]
     if (
         isolated.report.reports
         and suite_phases
         and isolated.report.reports != suite_phases
     ):
-        observe("control", [*argv, f"--badgerloop-node-id={red.test_id}"])
+        observe("control", [*argv, f"--badgerloop-node-id={test_id}"])
         if snapshot(repo, revision) != tree:
             return finish("FAILED", "tree_changed")
         return finish("FAILED", "unstable_test")
