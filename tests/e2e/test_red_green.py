@@ -2,6 +2,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -22,7 +23,7 @@ from pathlib import Path
 from uuid import uuid4
 args = sys.argv[1:]
 schema = json.loads(Path(args[args.index('--output-schema') + 1]).read_text())
-phase = {'RedResponse': 'RED', 'GreenResponse': 'GREEN', 'RefactorResponse': 'REFACTOR'}[schema['title']]
+phase = {'RedResponse': 'RED', 'GreenResponse': 'GREEN', 'RefactorResponse': 'REFACTOR', 'ReviewResponse': 'ASTRA'}[schema['title']]
 prompt = sys.stdin.read()
 mode = os.environ['MODE']
 if phase == 'RED':
@@ -41,6 +42,21 @@ elif phase == 'GREEN':
         Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return False\\n')
     else:
         Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return bool(value)\\n')
+elif phase == 'ASTRA':
+    if mode == 'review-error':
+        sys.exit(7)
+    data = json.loads(prompt.split('BEGIN CONTEXT DATA (JSON)\\n')[1].split('\\nEND CONTEXT DATA')[0])
+    if mode == 'review-change':
+        Path('src/email_check.py').write_text('changed')
+    response = {'verdict': 'APPROVED', 'decisions': [], 'new': []}
+    if mode == 'review-reject':
+        response = {'verdict': 'CHANGES_REQUIRED', 'decisions': [
+            {'id': f['id'], 'action': 'KEEP', 'reason': 'Still reproducible'}
+            for f in data['open_findings']
+        ], 'new': [] if data['open_findings'] else [
+            {'severity': 'MAJOR', 'path': 'src/email_check.py', 'line': 1,
+             'problem': 'Potential regression', 'evidence': 'Observed', 'suggestion': 'Check input'}
+        ]}
 else:
     if mode == 'refactor-blocked':
         response = {'verdict': 'BLOCKED', 'reason': 'Cannot safely simplify', 'evidence': 'GREEN remains available'}
@@ -159,8 +175,13 @@ def project(tmp_path):
     )
     assert baseline.ok
 
-    def run(mode="success", *, refactor=False):
-        action = controller.run_refactor if refactor else controller.run_red_green
+    def run(mode="success", *, refactor=False, astra=False):
+        if astra:
+            action = controller.run_astra
+        elif refactor:
+            action = controller.run_refactor
+        else:
+            action = controller.run_red_green
         return action(
             store,
             workspace,
@@ -423,3 +444,115 @@ def test_refactor_rechecks_skill_manifest_after_session(project):
     directory = store.run_dir / "steps" / str(request.step_id)
     assert not json.loads((directory / "skill-check.json").read_text())["ok"]
     assert not (directory / "checks").exists()
+
+
+def test_rl_21_01_first_astra_approval_goes_directly_to_opus(project):
+    store, _, workspace, run = project
+    run()
+    before = run(refactor=True)
+    state = run(astra=True)
+
+    assert state.phase == "OPUS" and state.status == "RUNNING"
+    assert state.tree == before.tree
+    assert (state.counts.ASTRA, state.counts.OPUS, state.counts.sessions) == (1, 0, 4)
+    request, result = records(store, state)[-1]
+    assert request.phase == "ASTRA" and request.model_alias == "astra"
+    assert request.allowed_files == [] and request.review_mode == "FULL"
+    assert request.round == 1 and result.facts.ok
+    directory = store.run_dir / "steps" / str(request.step_id)
+    prompt = (directory / "prompt.txt").read_text()
+    assert "test_empty_email" in prompt
+    assert "return bool(value)" in prompt
+    assert "refactor_diff" in prompt
+    assert (
+        (workspace / "src/email_check.py").read_text().endswith("return bool(value)\n")
+    )
+    assert run(astra=True) == state
+
+
+@pytest.mark.parametrize("final_mode", ["review-reject", "review-error"])
+def test_rl_21_02_to_04_rounds_are_reserved_once_and_never_exceed_three(
+    project, final_mode
+):
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    refactor = records(store, store.load())[-1][1]
+    for number in (1, 2):
+        state = run("review-reject", astra=True)
+        assert state.phase == "ASTRA_FIX"
+        assert state.counts.ASTRA == number and state.counts.OPUS == 0
+        # Apply an independently verified no-edit dispute receipt at the FIX boundary.
+        # The SOL execution entry point is implemented in RL-22.
+        request = StepRequest(
+            schema_version=4,
+            run_id=state.run_id,
+            step_id=uuid4(),
+            phase="ASTRA_FIX",
+            tree_before=state.tree,
+            role="coder",
+            model_alias="sol",
+            task_ref="task.json",
+            open_findings=list(state.findings.values()),
+        )
+        facts = refactor.facts.model_dump(exclude={"skills_ok"})
+        facts.update(tree_after=state.tree, changed_files=[])
+        result = StepResult(
+            schema_version=4,
+            run_id=state.run_id,
+            step_id=request.step_id,
+            phase=request.phase,
+            tree_before=state.tree,
+            response={
+                "verdict": "RESPONDED",
+                "answers": [
+                    {
+                        "id": key,
+                        "action": "DISPUTED",
+                        "reason": "Expected behavior",
+                        "evidence": "Contract",
+                    }
+                    for key in state.findings
+                ],
+            },
+            facts=facts,
+            usage=refactor.usage,
+        )
+        with store.locked() as writer:
+            prepared = writer.prepare(request)
+            path = prepared.step_dir / "result.json"
+            path.write_text(result.to_json())
+            state = writer.consume(path, current_tree=state.tree)
+        assert state.phase == "ASTRA" and state.counts.ASTRA == number
+
+    state = run(final_mode, astra=True)
+    assert state.counts.ASTRA == 3 and state.counts.OPUS == 0
+    if final_mode == "review-error":
+        assert state.status == "FAILED" and state.stop_reason == "CODEX_FAILED"
+        assert state.pending is not None
+        with store.locked() as writer:
+            resumed = writer.resume(
+                current_tree=state.tree, previous_process_stopped=True
+            )
+        assert resumed == state
+    else:
+        assert state.status == "RUNNING" and state.phase == "OPUS"
+        assert list(state.findings) == ["ASTRA-1-1"]
+        assert [event.action for event in state.findings["ASTRA-1-1"].history] == [
+            "DISPUTED",
+            "KEEP",
+            "DISPUTED",
+            "KEEP",
+        ]
+    assert run(astra=True) == state
+
+
+def test_astra_edit_is_rejected_without_approval(project):
+    store, _, _, run = project
+    run()
+    before = run(refactor=True)
+    state = run("review-change", astra=True)
+    assert state.status == "RECOVERY_REQUIRED"
+    assert state.tree == before.tree and state.approval is None
+    assert state.counts.ASTRA == 1
+    assert (store.run_dir / "steps" / str(state.pending) / "failure.json").is_file()
