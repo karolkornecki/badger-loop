@@ -36,6 +36,11 @@ from badgerloop.domain.models import (
 from badgerloop.domain.transitions import advance
 from badgerloop.execution._layout import separate_directories
 from badgerloop.execution.codex import SUPPORTED_VERSION, CodexError, run_codex
+from badgerloop.execution.opencode import SUPPORTED_VERSION as OPENCODE_VERSION
+from badgerloop.execution.opencode import (
+    OpenCodeError,
+    run_opencode,
+)
 from badgerloop.execution.process import RawRun
 from badgerloop.storage.receipts import read_result
 from badgerloop.storage.recovery import (
@@ -180,6 +185,47 @@ def run_astra(
     )
 
 
+def run_opus(
+    store: StateStore,
+    workspace: Path,
+    revision: str,
+    baseline: Baseline,
+    config: Config,
+    task: Task,
+    instructions: InstructionManifest,
+    *,
+    staging_root: Path,
+    execute_agent: Callable[..., RawRun],
+    execute_validation: Callable[[Sequence[str]], RawRun],
+    agent_env: Mapping[str, str],
+    cli_version: str,
+    max_context_bytes: int,
+    executable: str = "opencode",
+    secret_values: Sequence[str] = (),
+    skill_manifest: SkillManifest,
+) -> RunState:
+    """Run the next reserved full Opus review."""
+    return _run_development(
+        store,
+        workspace,
+        revision,
+        baseline,
+        config,
+        task,
+        instructions,
+        staging_root=staging_root,
+        execute_agent=execute_agent,
+        execute_validation=execute_validation,
+        agent_env=agent_env,
+        cli_version=cli_version,
+        max_context_bytes=max_context_bytes,
+        executable=executable,
+        secret_values=secret_values,
+        skill_manifest=skill_manifest,
+        phases=("OPUS",),
+    )
+
+
 def run_fix(
     store: StateStore,
     workspace: Path,
@@ -241,7 +287,7 @@ def _run_development(
     skill_manifest: SkillManifest | None,
     phases: tuple[str, ...],
 ) -> RunState:
-    """Run only the requested development phases using one durable workflow."""
+    """Run the requested phases using one durable workflow."""
     workspace, run_dir, staging_root = separate_directories(
         workspace, store.run_dir, staging_root
     )
@@ -258,7 +304,11 @@ def _run_development(
             return state
         if state.pending is not None:
             return writer.save(recovery_required(state, "PREVIOUS_PROCESS_UNCONFIRMED"))
-        if cli_version.removeprefix("codex-cli ") != SUPPORTED_VERSION:
+        opus = state.phase == "OPUS"
+        if opus:
+            if cli_version != OPENCODE_VERSION:
+                raise RunConflictError("unsupported OpenCode version")
+        elif cli_version.removeprefix("codex-cli ") != SUPPORTED_VERSION:
             raise RunConflictError("unsupported Codex version")
         if state.skills_digest is not None and skill_manifest is None:
             raise RunConflictError("approved skill manifest is required")
@@ -311,6 +361,7 @@ def _run_development(
             instructions,
             cli_version,
             skill_manifest,
+            harness="opencode" if opus else "codex",
         )
         baseline_path = baseline.command.stdout_path.parent / "pytest.json"
         baseline_ref = _relative(run_dir, baseline_path)
@@ -365,7 +416,7 @@ def _run_development(
                     workspace, run_dir, state, task
                 )
                 allowed = task.production_paths
-            elif state.phase == "ASTRA":
+            elif state.phase in ("ASTRA", "OPUS"):
                 material, evidence_refs = _review_context(
                     workspace, run_dir, state, task, secret_values
                 )
@@ -390,7 +441,7 @@ def _run_development(
                     skill_manifest,
                     production_changed=state.trees.get("red") != green_tree,
                 )
-            review = state.phase == "ASTRA"
+            review = state.phase in ("ASTRA", "OPUS")
             fix = state.phase in ("ASTRA_FIX", "OPUS_FIX")
             step_id = uuid4()
             request = StepRequest(
@@ -400,8 +451,8 @@ def _run_development(
                 phase=state.phase,
                 tree_before=state.tree,
                 role="reviewer" if review else "coder",
-                model_alias="astra" if review else "sol",
-                round=state.counts.ASTRA + 1 if review else None,
+                model_alias=state.phase.lower() if review else "sol",
+                round=getattr(state.counts, state.phase) + 1 if review else None,
                 review_mode="FULL" if review else None,
                 open_findings=[
                     finding for finding in state.findings.values() if is_open(finding)
@@ -440,7 +491,8 @@ def _run_development(
                     directory / "full.patch", material.full_diff.encode("utf-8")
                 )
             try:
-                agent = run_codex(
+                invoke = run_opencode if opus else run_codex
+                agent = invoke(
                     request,
                     config.models,
                     prompt,
@@ -456,14 +508,17 @@ def _run_development(
                     executable=executable,
                     cancelled=lambda: (run_dir / "cancel.request").exists(),
                 )
-            except CodexError as error:
+            except (CodexError, OpenCodeError) as error:
                 if error.raw is not None:
-                    _write_raw(directory, error.raw, error.final_output, secret_values)
+                    final = (
+                        error.final_output if isinstance(error, CodexError) else None
+                    )
+                    _write_raw(directory, error.raw, final, secret_values)
                 _write_once(directory / "failure.log", str(error).encode("utf-8"))
                 failure = StepFailure(
                     **_header(request),
                     failure=Failure(
-                        code="CODEX_FAILED",
+                        code="OPENCODE_FAILED" if opus else "CODEX_FAILED",
                         phase=request.phase,
                         log_ref=_relative(run_dir, directory / "failure.log"),
                         process_terminated=error.raw is not None,
@@ -478,7 +533,8 @@ def _run_development(
                 state = writer.save(advance(store.load(), failure))
                 writer.regenerate_views()
                 return state
-            _write_raw(directory, agent.raw, agent.final_output, secret_values)
+            final = agent.final_text.encode("utf-8") if opus else agent.final_output
+            _write_raw(directory, agent.raw, final, secret_values)
             if review:
                 tree = snapshot(workspace, revision)
                 try:
@@ -684,6 +740,21 @@ def _review_context(repo, run_dir, state, task, secrets):
         "development": [result.model_dump(mode="json") for result in development],
         "red_report": json.loads(red_report.read_text()),
     }
+    if state.phase == "OPUS":
+        evidence["prior_reviews"] = [
+            result.model_dump(mode="json")
+            for result in history
+            if result.phase in ("ASTRA", "OPUS")
+        ]
+        evidence["findings"] = {
+            key: finding.model_dump(mode="json")
+            for key, finding in state.findings.items()
+        }
+        refs.extend(
+            f"steps/{result.step_id}/result.json"
+            for result in history
+            if result.phase in ("ASTRA", "OPUS")
+        )
     return ContextMaterial(
         full_diff=build_scoped_patch(
             repo, state.trees["base"], state.tree, task=task, secret_values=secrets
@@ -771,7 +842,16 @@ def _contract_failure(writer, store, request, directory, reason, tree, *, code):
 
 
 def _bind_inputs(
-    writer, state, run_dir, config, task, instructions, cli_version, skill_manifest
+    writer,
+    state,
+    run_dir,
+    config,
+    task,
+    instructions,
+    cli_version,
+    skill_manifest,
+    *,
+    harness,
 ):
     inputs = {
         "config_digest": config.digest,
@@ -785,10 +865,11 @@ def _bind_inputs(
         if previous is not None and previous != value:
             raise RunConflictError(f"run input changed: {key}")
     versions = dict(state.cli_versions)
-    previous = versions.get("codex")
+    previous = versions.get(harness)
     if previous is not None and previous != cli_version:
-        raise RunConflictError("run Codex version changed")
-    versions["codex"] = cli_version
+        name = "OpenCode" if harness == "opencode" else "Codex"
+        raise RunConflictError(f"run {name} version changed")
+    versions[harness] = cli_version
     for name, value in (("task.json", task), ("config.json", config)):
         path = run_dir / name
         data = (value.model_dump_json() + "\n").encode("utf-8")

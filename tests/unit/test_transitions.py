@@ -633,3 +633,23 @@ def test_all_blocked_answers_are_preserved_before_stopping():
     assert all(
         finding.history[0].action == "BLOCKED" for finding in result.findings.values()
     )
+
+
+def test_rl_23_05_approval_for_a_different_tree_cannot_authorize_success():
+    state = RunState(
+        run_id=RUN_ID,
+        phase="VALIDATE",
+        pending=STEP_ID,
+        tree=GREEN_TREE,
+        test_id=TEST_ID,
+        approval=Approval(tree=BASE_TREE, step_id=RUN_ID),
+        trees={
+            "base": BASE_TREE,
+            "red": RED_TREE,
+            "green": GREEN_TREE,
+            "refactor": GREEN_TREE,
+        },
+    )
+    result = advance(state, check_result("VALIDATE", {"verdict": "CHECKED"}))
+    assert result.status == "FAILED"
+    assert "final" not in result.trees
