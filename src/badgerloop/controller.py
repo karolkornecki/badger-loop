@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from badgerloop.accounting.budget import apply_actual, forecast
 from badgerloop.config import Config, Task
 from badgerloop.context._files import ContextError
 from badgerloop.context.build import ContextMaterial, build_context
@@ -620,11 +621,6 @@ def _run_development(
                 "baseline evidence does not match the approved baseline"
             )
         while state.status == "RUNNING" and state.phase in phases:
-            remaining = (
-                config.budget.run_seconds
-                - state.elapsed_ms / 1000
-                - (time.monotonic() - started)
-            )
             if (run_dir / "cancel.request").exists():
                 return writer.save(
                     state.model_copy(
@@ -634,21 +630,17 @@ def _run_development(
                         }
                     )
                 )
-            if state.usage is not None and not state.usage.complete:
+            decision = forecast(state, config.budget, elapsed_ms=_elapsed_ms(started))
+            if not decision.allowed:
                 return writer.save(
                     state.model_copy(
                         update={
                             "status": "BUDGET_EXCEEDED",
-                            "stop_reason": "USAGE_UNKNOWN",
+                            "stop_reason": decision.reason,
                         }
                     )
                 )
-            if remaining <= 0 or state.counts.sessions >= config.budget.max_sessions:
-                return writer.save(
-                    state.model_copy(
-                        update={"status": "BUDGET_EXCEEDED", "stop_reason": "RUN_LIMIT"}
-                    )
-                )
+            remaining = decision.remaining_seconds
             red = None
             skills = ()
             green_tree = None
@@ -663,7 +655,12 @@ def _run_development(
                 allowed = task.production_paths
             elif state.phase in ("ASTRA", "OPUS"):
                 material, evidence_refs = _review_context(
-                    workspace, run_dir, state, task, secret_values
+                    workspace,
+                    run_dir,
+                    state,
+                    task,
+                    secret_values,
+                    compact=decision.compact_context,
                 )
                 allowed = ()
             elif state.phase in ("ASTRA_FIX", "OPUS_FIX"):
@@ -709,6 +706,7 @@ def _run_development(
                 allowed_files=list(allowed),
                 skills=list(skills),
                 green_tree=green_tree,
+                hard_tokens=config.budget.hard_tokens,
                 diff_ref=(
                     f"steps/{step_id}/full.patch"
                     if review
@@ -720,6 +718,26 @@ def _run_development(
             prompt = build_context(
                 request, task, instructions, material, max_bytes=max_context_bytes
             )
+            decision = forecast(state, config.budget, elapsed_ms=_elapsed_ms(started))
+            if not decision.allowed:
+                return writer.save(
+                    state.model_copy(
+                        update={
+                            "status": "BUDGET_EXCEEDED",
+                            "stop_reason": decision.reason,
+                        }
+                    )
+                )
+            remaining = decision.remaining_seconds
+            if (run_dir / "cancel.request").exists():
+                return writer.save(
+                    state.model_copy(
+                        update={
+                            "status": "CANCELLED",
+                            "stop_reason": "CANCEL_REQUESTED",
+                        }
+                    )
+                )
             prepared = writer.prepare(request)
             if not prepared.may_start:
                 return writer.save(
@@ -780,7 +798,9 @@ def _run_development(
                 _write_once(
                     directory / "failure.json", failure.to_json().encode("utf-8")
                 )
-                state = writer.save(advance(store.load(), failure))
+                state = writer.save(
+                    apply_actual(advance(store.load(), failure), request.hard_tokens)
+                )
                 writer.regenerate_views()
                 return state
             final = agent.final_text.encode("utf-8") if opus else agent.final_output
@@ -969,7 +989,7 @@ def _run_development(
         return state
 
 
-def _review_context(repo, run_dir, state, task, secrets):
+def _review_context(repo, run_dir, state, task, secrets, *, compact=False):
     history = read_history(state, run_dir / "steps")
     development = [
         result
@@ -994,13 +1014,18 @@ def _review_context(repo, run_dir, state, task, secrets):
     red_report = run_dir / "steps" / str(red.step_id) / "checks/new-test/pytest.json"
     if _relative(run_dir, red_report) not in refs:
         raise RunConflictError("accepted RED failure evidence is missing")
+    fields = (
+        {"step_id", "phase", "tree_before", "response", "facts"} if compact else None
+    )
     evidence = {
-        "development": [result.model_dump(mode="json") for result in development],
+        "development": [
+            result.model_dump(mode="json", include=fields) for result in development
+        ],
         "red_report": json.loads(red_report.read_text()),
     }
     if state.phase == "OPUS":
         evidence["prior_reviews"] = [
-            result.model_dump(mode="json")
+            result.model_dump(mode="json", include=fields)
             for result in history
             if result.phase in ("ASTRA", "OPUS")
         ]
@@ -1098,7 +1123,9 @@ def _contract_failure(
         ),
     )
     _write_once(directory / "failure.json", failure.to_json().encode("utf-8"))
-    state = writer.save(advance(store.load(), failure))
+    state = writer.save(
+        apply_actual(advance(store.load(), failure), request.hard_tokens)
+    )
     writer.regenerate_views()
     return state
 

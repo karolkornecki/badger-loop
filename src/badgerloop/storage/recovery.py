@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
 
+from badgerloop.accounting.budget import apply_actual
 from badgerloop.accounting.usage import summarize_usage
 from badgerloop.domain.models import (
     Phase,
@@ -67,7 +68,10 @@ def resume_state(
                         )
                     }
                 )
-            return advance(state, failure)
+            request = StepRequest.from_json(
+                _read_step_file(path.parent / "request.json", "request").decode("utf-8")
+            )
+            return apply_actual(advance(state, failure), request.hard_tokens)
         return consume_result(state, steps, path, current_tree)
     except (OSError, ValueError):
         return recovery_required(state, "PENDING_RESULT_INVALID")

@@ -214,3 +214,20 @@ def test_rl_05_05_orphaned_request_cannot_authorize_or_charge_a_round(
         "sessions": 1,
     }
     assert request_file.is_file()
+
+
+def test_rl_26_05_actual_overrun_retains_receipt_and_blocks_success(review):
+    store, request = review
+    request = StepRequest.model_validate(request.model_dump() | {"hard_tokens": 129})
+    with store.locked() as writer:
+        prepared = writer.prepare(request)
+        path = write_approved_result(prepared.step_dir, request)
+        applied = writer.consume(path, current_tree=TREE)
+    assert applied.status == "BUDGET_EXCEEDED"
+    assert applied.stop_reason == "HARD_TOKEN_LIMIT"
+    assert applied.usage.total_tokens == 130
+    assert applied.history == [request.step_id]
+    assert StepResult.from_json(path.read_text()).facts.ok
+    assert applied.counts.ASTRA == 1
+    with store.locked() as writer:
+        assert writer.consume(path, current_tree=TREE) == applied
