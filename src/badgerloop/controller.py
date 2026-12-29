@@ -42,11 +42,13 @@ from badgerloop.domain.models import (
 from badgerloop.domain.transitions import advance
 from badgerloop.execution._layout import separate_directories
 from badgerloop.execution.codex import SUPPORTED_VERSION, CodexError, run_codex
+from badgerloop.execution.codex import observed_usage as observed_codex_usage
 from badgerloop.execution.opencode import SUPPORTED_VERSION as OPENCODE_VERSION
 from badgerloop.execution.opencode import (
     OpenCodeError,
     run_opencode,
 )
+from badgerloop.execution.opencode import observed_usage as observed_opencode_usage
 from badgerloop.execution.process import RawRun
 from badgerloop.report import render_report
 from badgerloop.storage.receipts import read_result
@@ -331,6 +333,7 @@ def _finalize(
     skill_manifest,
     secrets,
 ):
+    started = time.monotonic()
     state = store.load()
     run_dir = store.run_dir
     if state.pending is not None:
@@ -439,7 +442,10 @@ def _finalize(
         secrets,
     )
     result = StepResult(
-        **_header(request), response=ValidationResponse(verdict="CHECKED"), facts=facts
+        **_header(request),
+        response=ValidationResponse(verdict="CHECKED"),
+        facts=facts,
+        elapsed_ms=_elapsed_ms(started),
     )
     path = directory / "result.json"
     _write_once(path, (result.to_json() + "\n").encode("utf-8"))
@@ -748,7 +754,10 @@ def _run_development(
                     cancelled=lambda: (run_dir / "cancel.request").exists(),
                 )
             except (CodexError, OpenCodeError) as error:
+                usage = None
                 if error.raw is not None:
+                    observe = observed_opencode_usage if opus else observed_codex_usage
+                    usage = observe(error.raw)
                     final = (
                         error.final_output if isinstance(error, CodexError) else None
                     )
@@ -756,6 +765,8 @@ def _run_development(
                 _write_once(directory / "failure.log", str(error).encode("utf-8"))
                 failure = StepFailure(
                     **_header(request),
+                    usage=usage,
+                    elapsed_ms=_elapsed_ms(started),
                     failure=Failure(
                         code="OPENCODE_FAILED" if opus else "CODEX_FAILED",
                         phase=request.phase,
@@ -797,6 +808,7 @@ def _run_development(
                             review_mode="FULL",
                         ),
                         usage=agent.usage,
+                        elapsed_ms=_elapsed_ms(started),
                     )
                     advance(store.load(), result)
                 except ValueError as error:
@@ -808,12 +820,15 @@ def _run_development(
                         str(error),
                         tree,
                         code="REVIEW_FAILED",
+                        usage=agent.usage,
+                        elapsed_ms=_elapsed_ms(started),
                     )
                     return state
                 path = directory / "result.json"
                 _write_once(path, (result.to_json() + "\n").encode("utf-8"))
                 state = writer.consume(path, current_tree=tree)
                 writer.regenerate_views()
+                started = time.monotonic()
                 continue
             if fix:
                 tree = snapshot(workspace, revision)
@@ -833,6 +848,8 @@ def _run_development(
                         str(error),
                         tree,
                         code="FIX_CONTRACT",
+                        usage=agent.usage,
+                        elapsed_ms=_elapsed_ms(started),
                     )
             gate = None
             skill_error = (
@@ -940,6 +957,7 @@ def _run_development(
                 response=agent.response,
                 facts=facts,
                 usage=agent.usage,
+                elapsed_ms=_elapsed_ms(started),
             )
             if fix and facts.ok:
                 _record_fix_progress(run_dir, state, result, directory)
@@ -947,6 +965,7 @@ def _run_development(
             _write_once(path, (result.to_json() + "\n").encode("utf-8"))
             state = writer.consume(path, current_tree=tree)
             writer.regenerate_views()
+            started = time.monotonic()
         return state
 
 
@@ -1062,10 +1081,14 @@ def _record_fix_progress(run_dir, state, result, directory):
         )
 
 
-def _contract_failure(writer, store, request, directory, reason, tree, *, code):
+def _contract_failure(
+    writer, store, request, directory, reason, tree, *, code, usage, elapsed_ms
+):
     _write_once(directory / "failure.log", reason.encode("utf-8"))
     failure = StepFailure(
         **_header(request),
+        usage=usage,
+        elapsed_ms=elapsed_ms,
         failure=Failure(
             code=code,
             phase=request.phase,
@@ -1367,6 +1390,10 @@ def _facts(
     if request.phase == "REFACTOR":
         return RefactorFacts(**check_facts.model_dump(), skills_ok=skills_ok)
     return check_facts
+
+
+def _elapsed_ms(started):
+    return round((time.monotonic() - started) * 1000)
 
 
 def _header(request):

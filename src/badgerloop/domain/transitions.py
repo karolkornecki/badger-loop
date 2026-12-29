@@ -1,5 +1,6 @@
 """Pure transitions for the BadgerLoop workflow."""
 
+from badgerloop.accounting.usage import add_run_usage
 from badgerloop.domain.findings import (
     FindingsError,
     apply_fix,
@@ -57,6 +58,11 @@ def advance(state: RunState, receipt: Receipt) -> RunState:
         _apply_result(next_state, receipt)
         next_state.pending = None
         next_state.request_digest = None
+    if isinstance(receipt, (StepResult, StepFailure)):
+        elapsed = receipt.elapsed_ms
+        if elapsed is None and receipt.usage is not None:
+            elapsed = receipt.usage.elapsed_ms
+        next_state.elapsed_ms += elapsed or 0
     return next_state
 
 
@@ -77,6 +83,8 @@ def _apply_preflight(state: RunState, receipt: PreflightReceipt) -> None:
 
 def _apply_failure(state: RunState, receipt: StepFailure) -> None:
     failure = receipt.failure
+    if receipt.phase != "VALIDATE":
+        state.usage = add_run_usage(state.usage, receipt.usage)
     state.stop_reason = failure.code
     if failure.process_terminated and failure.effects_known:
         state.status = "FAILED"
