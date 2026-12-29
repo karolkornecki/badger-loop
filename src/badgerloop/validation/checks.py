@@ -13,6 +13,7 @@ from badgerloop.validation.evidence import (
     Baseline,
     PytestEvidence,
     complete_test_reports,
+    run_command,
     run_pytest,
 )
 from badgerloop.workspace._git import run_git
@@ -262,3 +263,160 @@ def _safe_imports(old: ast.Module, function: ast.AST, imports: list) -> bool:
                 return False
             existing.add(name)
     return True
+
+
+@dataclass(frozen=True)
+class GreenGate:
+    status: Literal["PASSED", "FAILED"]
+    reason: str
+    tree: str
+    test_id: str | None
+    green_tree: str | None = None
+    passed_tests: int = 0
+    evidence_refs: tuple[str, ...] = ()
+    failed_check: tuple[str, ...] | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "PASSED"
+
+
+def verify_green(
+    repo: Path,
+    revision: str,
+    baseline: Baseline,
+    red: RedGate,
+    task: Task,
+    argv: Sequence[str],
+    evidence_dir: Path,
+    execute: Callable[[Sequence[str]], RawRun],
+    *,
+    checks: Sequence[Sequence[str]] = (),
+    secret_values: Sequence[str] = (),
+) -> GreenGate:
+    """Authorize GREEN only for a verified, passing production change."""
+    tree = snapshot(repo, revision)
+    evidence_dir = evidence_dir.resolve()
+    if evidence_dir.is_relative_to(repo.resolve()):
+        raise ValueError("evidence directory must be outside the workspace")
+    evidence_dir.mkdir(mode=0o700)
+    refs = []
+    passed_tests = 0
+    failed_check = None
+
+    def finish(status, reason):
+        result = GreenGate(
+            status,
+            reason,
+            tree,
+            red.test_id,
+            tree if status == "PASSED" else None,
+            passed_tests,
+            tuple(refs),
+            failed_check,
+        )
+        (evidence_dir / "green.json").write_text(
+            json.dumps(asdict(result), sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return result
+
+    def observe(name, arguments):
+        result = run_pytest(
+            arguments, tree, evidence_dir / name, execute, redact_values=secret_values
+        )
+        refs.append(f"{name}/command.json")
+        if (evidence_dir / name / "pytest.json").is_file():
+            refs.append(f"{name}/pytest.json")
+        return result
+
+    if (
+        not baseline.ok
+        or baseline.report is None
+        or not red.ok
+        or red.red_tree is None
+        or red.test_id is None
+    ):
+        return finish("FAILED", "invalid_red")
+    if tree == red.red_tree:
+        return finish("FAILED", "no_production_change")
+    if any(
+        change.path in task.test_paths for change in changes(repo, red.red_tree, tree)
+    ):
+        return finish("FAILED", "test_changed")
+    try:
+        verify_changes(
+            repo,
+            red.red_tree,
+            tree,
+            task=task,
+            phase="GREEN",
+            secret_values=secret_values,
+        )
+    except ScopeError:
+        return finish("FAILED", "scope_violation")
+
+    expected = set(baseline.report.node_ids) | {red.test_id}
+    collection = observe("collection", [*argv, "--collect-only"])
+    if snapshot(repo, revision) != tree:
+        return finish("FAILED", "tree_changed")
+    if (
+        not collection.reliable
+        or not collection.command.ok
+        or collection.report.collection_errors
+        or collection.report.reports
+    ):
+        return finish("FAILED", "collection_failed")
+    if set(collection.report.node_ids) != expected or len(
+        collection.report.node_ids
+    ) != len(expected):
+        return finish("FAILED", "collection_changed")
+
+    isolated = observe("new-test", [*argv, f"--badgerloop-node-id={red.test_id}"])
+    if snapshot(repo, revision) != tree:
+        return finish("FAILED", "tree_changed")
+    if (
+        not isolated.reliable
+        or isolated.report.node_ids != [red.test_id]
+        or isolated.report.collection_errors
+        or isolated.command.exit_code not in (0, 1)
+    ):
+        return finish("FAILED", "test_failed")
+    suite = observe("suite", argv)
+    if snapshot(repo, revision) != tree:
+        return finish("FAILED", "tree_changed")
+    if (
+        not suite.reliable
+        or suite.report.collection_errors
+        or set(suite.report.node_ids) != expected
+        or len(suite.report.node_ids) != len(expected)
+    ):
+        return finish("FAILED", "suite_failed")
+    suite_phases = [
+        phase for phase in suite.report.reports if phase.node_id == red.test_id
+    ]
+    if (
+        isolated.report.reports
+        and suite_phases
+        and isolated.report.reports != suite_phases
+    ):
+        observe("control", [*argv, f"--badgerloop-node-id={red.test_id}"])
+        if snapshot(repo, revision) != tree:
+            return finish("FAILED", "tree_changed")
+        return finish("FAILED", "unstable_test")
+    if not _all_passed(isolated):
+        return finish("FAILED", "test_failed")
+    if not _all_passed(suite):
+        return finish("FAILED", "suite_failed")
+    passed_tests = suite.report.passed
+    for number, check in enumerate(checks, start=1):
+        name = f"check-{number}"
+        result = run_command(
+            check, tree, evidence_dir / name, execute, redact_values=secret_values
+        )
+        refs.append(f"{name}/command.json")
+        if snapshot(repo, revision) != tree:
+            return finish("FAILED", "tree_changed")
+        if not result.ok:
+            failed_check = tuple(result.argv)
+            return finish("FAILED", "required_check_failed")
+    return finish("PASSED", "all_checks_passed")
