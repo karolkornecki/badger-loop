@@ -23,7 +23,7 @@ from pathlib import Path
 from uuid import uuid4
 args = sys.argv[1:]
 schema = json.loads(Path(args[args.index('--output-schema') + 1]).read_text())
-phase = {'RedResponse': 'RED', 'GreenResponse': 'GREEN', 'RefactorResponse': 'REFACTOR', 'ReviewResponse': 'ASTRA'}[schema['title']]
+phase = {'RedResponse': 'RED', 'GreenResponse': 'GREEN', 'RefactorResponse': 'REFACTOR', 'ReviewResponse': 'ASTRA', 'FixResponse': 'FIX'}[schema['title']]
 prompt = sys.stdin.read()
 mode = os.environ['MODE']
 if phase == 'RED':
@@ -49,7 +49,7 @@ elif phase == 'ASTRA':
     if mode == 'review-change':
         Path('src/email_check.py').write_text('changed')
     response = {'verdict': 'APPROVED', 'decisions': [], 'new': []}
-    if mode == 'review-reject':
+    if mode in ('review-reject', 'review-mixed'):
         response = {'verdict': 'CHANGES_REQUIRED', 'decisions': [
             {'id': f['id'], 'action': 'KEEP', 'reason': 'Still reproducible'}
             for f in data['open_findings']
@@ -57,6 +57,26 @@ elif phase == 'ASTRA':
             {'severity': 'MAJOR', 'path': 'src/email_check.py', 'line': 1,
              'problem': 'Potential regression', 'evidence': 'Observed', 'suggestion': 'Check input'}
         ]}
+        if mode == 'review-mixed' and not data['open_findings']:
+            response['new'].append({**response['new'][0], 'problem': 'Independent concern'})
+elif phase == 'FIX':
+    data = json.loads(prompt.split('BEGIN CONTEXT DATA (JSON)\\n')[1].split('\\nEND CONTEXT DATA')[0])
+    ids = [f['id'] for f in data['open_findings'] if f['severity'] in ('MAJOR', 'BLOCKER')]
+    response = {'verdict': 'RESPONDED', 'answers': [
+        {'id': key, 'action': 'DISPUTED', 'reason': 'Evidence supports existing behavior', 'evidence': 'Contract'}
+        for key in ids
+    ]}
+    if mode in ('fix-mixed', 'fix-regression'):
+        response['answers'][0]['action'] = 'FIXED'
+        Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return ' + ('False' if mode == 'fix-regression' else 'value != ""') + '\\n')
+    elif mode == 'fix-blocked':
+        for answer in response['answers']:
+            answer['action'] = 'BLOCKED'
+            answer['reason'] = 'Frozen test change required'
+    elif mode == 'fix-no-change':
+        response['answers'][0]['action'] = 'FIXED'
+    elif mode == 'fix-missing':
+        response['answers'].pop()
 else:
     if mode == 'refactor-blocked':
         response = {'verdict': 'BLOCKED', 'reason': 'Cannot safely simplify', 'evidence': 'GREEN remains available'}
@@ -175,8 +195,10 @@ def project(tmp_path):
     )
     assert baseline.ok
 
-    def run(mode="success", *, refactor=False, astra=False):
-        if astra:
+    def run(mode="success", *, refactor=False, astra=False, fix=False):
+        if fix:
+            action = controller.run_fix
+        elif astra:
             action = controller.run_astra
         elif refactor:
             action = controller.run_refactor
@@ -477,53 +499,17 @@ def test_rl_21_02_to_04_rounds_are_reserved_once_and_never_exceed_three(
     store, _, _, run = project
     run()
     run(refactor=True)
-    refactor = records(store, store.load())[-1][1]
     for number in (1, 2):
         state = run("review-reject", astra=True)
         assert state.phase == "ASTRA_FIX"
         assert state.counts.ASTRA == number and state.counts.OPUS == 0
-        # Apply an independently verified no-edit dispute receipt at the FIX boundary.
-        # The SOL execution entry point is implemented in RL-22.
-        request = StepRequest(
-            schema_version=4,
-            run_id=state.run_id,
-            step_id=uuid4(),
-            phase="ASTRA_FIX",
-            tree_before=state.tree,
-            role="coder",
-            model_alias="sol",
-            task_ref="task.json",
-            open_findings=list(state.findings.values()),
-        )
-        facts = refactor.facts.model_dump(exclude={"skills_ok"})
-        facts.update(tree_after=state.tree, changed_files=[])
-        result = StepResult(
-            schema_version=4,
-            run_id=state.run_id,
-            step_id=request.step_id,
-            phase=request.phase,
-            tree_before=state.tree,
-            response={
-                "verdict": "RESPONDED",
-                "answers": [
-                    {
-                        "id": key,
-                        "action": "DISPUTED",
-                        "reason": "Expected behavior",
-                        "evidence": "Contract",
-                    }
-                    for key in state.findings
-                ],
-            },
-            facts=facts,
-            usage=refactor.usage,
-        )
-        with store.locked() as writer:
-            prepared = writer.prepare(request)
-            path = prepared.step_dir / "result.json"
-            path.write_text(result.to_json())
-            state = writer.consume(path, current_tree=state.tree)
+        state = run("fix-dispute", fix=True)
         assert state.phase == "ASTRA" and state.counts.ASTRA == number
+        warning = store.run_dir / "steps" / str(state.history[-1]) / "warning.json"
+        if number == 1:
+            assert not warning.exists()
+        else:
+            assert json.loads(warning.read_text())["code"] == "NO_FIX_PROGRESS"
 
     state = run(final_mode, astra=True)
     assert state.counts.ASTRA == 3 and state.counts.OPUS == 0
@@ -555,4 +541,137 @@ def test_astra_edit_is_rejected_without_approval(project):
     assert state.status == "RECOVERY_REQUIRED"
     assert state.tree == before.tree and state.approval is None
     assert state.counts.ASTRA == 1
+    assert (store.run_dir / "steps" / str(state.pending) / "failure.json").is_file()
+
+
+def _opus_reject(store, state):
+    request = StepRequest(
+        schema_version=4,
+        run_id=state.run_id,
+        step_id=uuid4(),
+        phase="OPUS",
+        tree_before=state.tree,
+        role="reviewer",
+        model_alias="opus",
+        task_ref="task.json",
+        round=1,
+        review_mode="FULL",
+        diff_ref="full.patch",
+    )
+    finding = {
+        "severity": "MAJOR",
+        "path": "src/email_check.py",
+        "line": 1,
+        "problem": "Possible regression",
+        "evidence": "Observed",
+        "suggestion": "Check input",
+    }
+    result = StepResult(
+        schema_version=4,
+        run_id=state.run_id,
+        step_id=request.step_id,
+        phase=request.phase,
+        tree_before=state.tree,
+        response={
+            "verdict": "CHANGES_REQUIRED",
+            "decisions": [],
+            "new": [finding, {**finding, "problem": "Independent concern"}],
+        },
+        facts={
+            "ok": True,
+            "exit_code": 0,
+            "tree_after": state.tree,
+            "changed_files": [],
+            "scope_ok": True,
+            "review_mode": "FULL",
+        },
+        usage=records(store, state)[-1][1].usage,
+    )
+    with store.locked() as writer:
+        prepared = writer.prepare(request)
+        path = prepared.step_dir / "result.json"
+        path.write_text(result.to_json())
+        return writer.consume(path, current_tree=state.tree)
+
+
+@pytest.mark.parametrize("reviewer", ["ASTRA", "OPUS"])
+def test_rl_22_03_fix_and_independent_dispute_return_to_original_reviewer(
+    project, reviewer
+):
+    store, _, workspace, run = project
+    run()
+    run(refactor=True)
+    if reviewer == "ASTRA":
+        before = run("review-mixed", astra=True)
+    else:
+        before = _opus_reject(store, run(astra=True))
+    assert before.phase == f"{reviewer}_FIX" and len(before.findings) == 2
+
+    state = run("fix-mixed", fix=True)
+
+    assert state.phase == reviewer and state.status == "RUNNING"
+    assert state.counts.ASTRA == before.counts.ASTRA == 1
+    assert state.counts.OPUS == before.counts.OPUS == (1 if reviewer == "OPUS" else 0)
+    assert state.tree != before.tree
+    assert [finding.history[-1].action for finding in state.findings.values()] == [
+        "FIXED",
+        "DISPUTED",
+    ]
+    request, result = records(store, state)[-1]
+    assert request.phase == f"{reviewer}_FIX" and request.model_alias == "sol"
+    assert request.allowed_files == ["src/email_check.py"]
+    assert (
+        result.facts.test_frozen
+        and result.facts.suite_passed
+        and result.facts.checks_passed
+    )
+    assert 'return value != ""' in (workspace / "src/email_check.py").read_text()
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "phase", "action"),
+    [
+        ("fix-dispute", "RUNNING", "ASTRA", "DISPUTED"),
+        ("fix-blocked", "NEEDS_HUMAN_ATTENTION", "ASTRA_FIX", "BLOCKED"),
+        ("fix-regression", "FAILED", "ASTRA_FIX", None),
+    ],
+)
+def test_rl_22_04_to_06_dispute_blocked_and_regression(
+    project, mode, status, phase, action
+):
+    store, _, workspace, run = project
+    run()
+    run(refactor=True)
+    before = run("review-reject", astra=True)
+    frozen = (workspace / "tests/test_email.py").read_bytes()
+    state = run(mode, fix=True)
+
+    assert (state.status, state.phase) == (status, phase)
+    assert state.tree == before.tree
+    assert state.counts.ASTRA == before.counts.ASTRA == 1
+    assert state.counts.OPUS == 0
+    assert (workspace / "tests/test_email.py").read_bytes() == frozen
+    request, result = records(store, state)[-1]
+    assert request.phase == "ASTRA_FIX" and result.facts.test_frozen
+    if mode == "fix-regression":
+        assert not result.facts.suite_passed
+        assert state.findings == before.findings
+        assert run(astra=True) == state
+    else:
+        assert result.facts.suite_passed and result.facts.tree_after == before.tree
+        assert state.findings["ASTRA-1-1"].history[-1].action == action
+    assert run(mode, fix=True) == state
+
+
+@pytest.mark.parametrize("mode", ["fix-missing", "fix-no-change"])
+def test_rl_22_01_02_invalid_fix_response_rejected_atomically(project, mode):
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    before = run("review-mixed", astra=True)
+    state = run(mode, fix=True)
+
+    assert state.status == "FAILED" and state.stop_reason == "FIX_CONTRACT"
+    assert state.findings == before.findings and state.tree == before.tree
+    assert state.history == before.history
     assert (store.run_dir / "steps" / str(state.pending) / "failure.json").is_file()

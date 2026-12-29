@@ -18,7 +18,7 @@ from badgerloop.context.skills import (
     select_refactor_skills,
     verify_skills,
 )
-from badgerloop.domain.findings import is_open
+from badgerloop.domain.findings import FindingsError, apply_fix, is_open
 from badgerloop.domain.models import (
     SCHEMA_VERSION,
     CheckFacts,
@@ -46,6 +46,7 @@ from badgerloop.storage.recovery import (
 from badgerloop.storage.state import BusyError, StateStore, _publish_file
 from badgerloop.validation.checks import (
     RedGate,
+    verify_fix,
     verify_green,
     verify_red,
     verify_refactor,
@@ -176,6 +177,47 @@ def run_astra(
         secret_values=secret_values,
         skill_manifest=skill_manifest,
         phases=("ASTRA",),
+    )
+
+
+def run_fix(
+    store: StateStore,
+    workspace: Path,
+    revision: str,
+    baseline: Baseline,
+    config: Config,
+    task: Task,
+    instructions: InstructionManifest,
+    *,
+    staging_root: Path,
+    execute_agent: Callable[..., RawRun],
+    execute_validation: Callable[[Sequence[str]], RawRun],
+    agent_env: Mapping[str, str],
+    cli_version: str,
+    max_context_bytes: int,
+    executable: str = "codex",
+    secret_values: Sequence[str] = (),
+    skill_manifest: SkillManifest,
+) -> RunState:
+    """Run SOL's response to either reviewer's open findings."""
+    return _run_development(
+        store,
+        workspace,
+        revision,
+        baseline,
+        config,
+        task,
+        instructions,
+        staging_root=staging_root,
+        execute_agent=execute_agent,
+        execute_validation=execute_validation,
+        agent_env=agent_env,
+        cli_version=cli_version,
+        max_context_bytes=max_context_bytes,
+        executable=executable,
+        secret_values=secret_values,
+        skill_manifest=skill_manifest,
+        phases=("ASTRA_FIX", "OPUS_FIX"),
     )
 
 
@@ -328,6 +370,11 @@ def _run_development(
                     workspace, run_dir, state, task, secret_values
                 )
                 allowed = ()
+            elif state.phase in ("ASTRA_FIX", "OPUS_FIX"):
+                material, evidence_refs = _fix_context(
+                    workspace, run_dir, state, task, secret_values
+                )
+                allowed = task.production_paths
             else:
                 if skill_manifest is None:
                     raise RunConflictError(
@@ -344,6 +391,7 @@ def _run_development(
                     production_changed=state.trees.get("red") != green_tree,
                 )
             review = state.phase == "ASTRA"
+            fix = state.phase in ("ASTRA_FIX", "OPUS_FIX")
             step_id = uuid4()
             request = StepRequest(
                 schema_version=SCHEMA_VERSION,
@@ -358,7 +406,7 @@ def _run_development(
                 open_findings=[
                     finding for finding in state.findings.values() if is_open(finding)
                 ]
-                if review
+                if review or fix
                 else [],
                 task_ref="task.json",
                 evidence_refs=evidence_refs,
@@ -457,8 +505,14 @@ def _run_development(
                     )
                     advance(store.load(), result)
                 except ValueError as error:
-                    state = _review_failure(
-                        writer, store, request, directory, str(error), tree
+                    state = _contract_failure(
+                        writer,
+                        store,
+                        request,
+                        directory,
+                        str(error),
+                        tree,
+                        code="REVIEW_FAILED",
                     )
                     return state
                 path = directory / "result.json"
@@ -466,6 +520,25 @@ def _run_development(
                 state = writer.consume(path, current_tree=tree)
                 writer.regenerate_views()
                 continue
+            if fix:
+                tree = snapshot(workspace, revision)
+                try:
+                    apply_fix(
+                        state.findings,
+                        agent.response,
+                        tree_before=request.tree_before,
+                        tree_after=tree,
+                    )
+                except FindingsError as error:
+                    return _contract_failure(
+                        writer,
+                        store,
+                        request,
+                        directory,
+                        str(error),
+                        tree,
+                        code="FIX_CONTRACT",
+                    )
             gate = None
             skill_error = (
                 _skill_error(skill_manifest) if request.phase == "REFACTOR" else None
@@ -492,6 +565,21 @@ def _run_development(
                         config.validation.suite,
                         directory / "checks",
                         execute_validation,
+                        checks=config.validation.checks,
+                        secret_values=secret_values,
+                    )
+                elif fix:
+                    gate = verify_fix(
+                        workspace,
+                        revision,
+                        baseline,
+                        request.tree_before,
+                        state.test_id,
+                        task,
+                        config.validation.suite,
+                        directory / "checks",
+                        execute_validation,
+                        phase=request.phase,
                         checks=config.validation.checks,
                         secret_values=secret_values,
                     )
@@ -558,6 +646,8 @@ def _run_development(
                 facts=facts,
                 usage=agent.usage,
             )
+            if fix and facts.ok:
+                _record_fix_progress(run_dir, state, result, directory)
             path = directory / "result.json"
             _write_once(path, (result.to_json() + "\n").encode("utf-8"))
             state = writer.consume(path, current_tree=tree)
@@ -609,12 +699,65 @@ def _review_context(repo, run_dir, state, task, secrets):
     ), list(dict.fromkeys(refs))
 
 
-def _review_failure(writer, store, request, directory, reason, tree):
+def _fix_context(repo, run_dir, state, task, secrets):
+    history = read_history(state, run_dir / "steps")
+    reviewer = state.phase.removesuffix("_FIX")
+    if (
+        not history
+        or history[-1].phase != reviewer
+        or history[-1].response.verdict != "CHANGES_REQUIRED"
+    ):
+        raise RunConflictError("FIX requires an accepted review requesting changes")
+    if history[-1].facts.tree_after != state.tree:
+        raise RunConflictError("FIX review does not match the current tree")
+    test_path = state.test_id.split("::", 1)[0]
+    excerpts = {
+        path: _read_blob(repo, state.tree, path)
+        for path in (*task.production_paths, test_path)
+    }
+    latest = next(
+        result
+        for result in reversed(history)
+        if result.phase in ("GREEN", "REFACTOR", "ASTRA_FIX", "OPUS_FIX")
+    )
+    return ContextMaterial(
+        relevant_excerpts=json.dumps(excerpts, sort_keys=True),
+        latest_changes=build_scoped_patch(
+            repo, latest.tree_before, state.tree, task=task, secret_values=secrets
+        ).decode("utf-8"),
+    ), [
+        _relative(run_dir, run_dir / "steps" / str(history[-1].step_id) / "result.json")
+    ]
+
+
+def _record_fix_progress(run_dir, state, result, directory):
+    previous = next(
+        (
+            step
+            for step in reversed(read_history(state, run_dir / "steps"))
+            if step.phase in ("ASTRA_FIX", "OPUS_FIX")
+        ),
+        None,
+    )
+    if previous is None or previous.facts.tree_after != result.facts.tree_after:
+        return
+    reasons = {answer.id: answer.reason for answer in result.response.answers}
+    if reasons == {answer.id: answer.reason for answer in previous.response.answers}:
+        _write_once(
+            directory / "warning.json",
+            (
+                json.dumps({"code": "NO_FIX_PROGRESS", "finding_ids": sorted(reasons)})
+                + "\n"
+            ).encode("utf-8"),
+        )
+
+
+def _contract_failure(writer, store, request, directory, reason, tree, *, code):
     _write_once(directory / "failure.log", reason.encode("utf-8"))
     failure = StepFailure(
         **_header(request),
         failure=Failure(
-            code="REVIEW_FAILED",
+            code=code,
             phase=request.phase,
             log_ref=_relative(store.run_dir, directory / "failure.log"),
             process_terminated=True,
