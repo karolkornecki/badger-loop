@@ -1,4 +1,4 @@
-"""Controller orchestration of the RED, GREEN and REFACTOR sessions."""
+"""Controller orchestration of development and review sessions."""
 
 import fcntl
 import json
@@ -18,6 +18,7 @@ from badgerloop.context.skills import (
     select_refactor_skills,
     verify_skills,
 )
+from badgerloop.domain.findings import is_open
 from badgerloop.domain.models import (
     SCHEMA_VERSION,
     CheckFacts,
@@ -25,6 +26,7 @@ from badgerloop.domain.models import (
     PreflightReceipt,
     RedFacts,
     RefactorFacts,
+    ReviewFacts,
     ReviewLimits,
     RunState,
     StepFailure,
@@ -36,7 +38,11 @@ from badgerloop.execution._layout import separate_directories
 from badgerloop.execution.codex import SUPPORTED_VERSION, CodexError, run_codex
 from badgerloop.execution.process import RawRun
 from badgerloop.storage.receipts import read_result
-from badgerloop.storage.recovery import RunConflictError, recovery_required
+from badgerloop.storage.recovery import (
+    RunConflictError,
+    read_history,
+    recovery_required,
+)
 from badgerloop.storage.state import BusyError, StateStore, _publish_file
 from badgerloop.validation.checks import (
     RedGate,
@@ -129,6 +135,47 @@ def run_refactor(
         secret_values=secret_values,
         skill_manifest=skill_manifest,
         phases=("REFACTOR",),
+    )
+
+
+def run_astra(
+    store: StateStore,
+    workspace: Path,
+    revision: str,
+    baseline: Baseline,
+    config: Config,
+    task: Task,
+    instructions: InstructionManifest,
+    *,
+    staging_root: Path,
+    execute_agent: Callable[..., RawRun],
+    execute_validation: Callable[[Sequence[str]], RawRun],
+    agent_env: Mapping[str, str],
+    cli_version: str,
+    max_context_bytes: int,
+    executable: str = "codex",
+    secret_values: Sequence[str] = (),
+    skill_manifest: SkillManifest,
+) -> RunState:
+    """Run the next reserved full Astra review."""
+    return _run_development(
+        store,
+        workspace,
+        revision,
+        baseline,
+        config,
+        task,
+        instructions,
+        staging_root=staging_root,
+        execute_agent=execute_agent,
+        execute_validation=execute_validation,
+        agent_env=agent_env,
+        cli_version=cli_version,
+        max_context_bytes=max_context_bytes,
+        executable=executable,
+        secret_values=secret_values,
+        skill_manifest=skill_manifest,
+        phases=("ASTRA",),
     )
 
 
@@ -276,6 +323,11 @@ def _run_development(
                     workspace, run_dir, state, task
                 )
                 allowed = task.production_paths
+            elif state.phase == "ASTRA":
+                material, evidence_refs = _review_context(
+                    workspace, run_dir, state, task, secret_values
+                )
+                allowed = ()
             else:
                 if skill_manifest is None:
                     raise RunConflictError(
@@ -291,6 +343,7 @@ def _run_development(
                     skill_manifest,
                     production_changed=state.trees.get("red") != green_tree,
                 )
+            review = state.phase == "ASTRA"
             step_id = uuid4()
             request = StepRequest(
                 schema_version=SCHEMA_VERSION,
@@ -298,16 +351,27 @@ def _run_development(
                 step_id=step_id,
                 phase=state.phase,
                 tree_before=state.tree,
-                role="coder",
-                model_alias="sol",
+                role="reviewer" if review else "coder",
+                model_alias="astra" if review else "sol",
+                round=state.counts.ASTRA + 1 if review else None,
+                review_mode="FULL" if review else None,
+                open_findings=[
+                    finding for finding in state.findings.values() if is_open(finding)
+                ]
+                if review
+                else [],
                 task_ref="task.json",
                 evidence_refs=evidence_refs,
                 allowed_files=list(allowed),
                 skills=list(skills),
                 green_tree=green_tree,
-                diff_ref=f"steps/{step_id}/green.patch"
-                if green_tree is not None
-                else None,
+                diff_ref=(
+                    f"steps/{step_id}/full.patch"
+                    if review
+                    else f"steps/{step_id}/green.patch"
+                    if green_tree is not None
+                    else None
+                ),
             )
             prompt = build_context(
                 request, task, instructions, material, max_bytes=max_context_bytes
@@ -322,6 +386,10 @@ def _run_development(
             if request.phase == "REFACTOR":
                 _write_once(
                     directory / "green.patch", material.green_diff.encode("utf-8")
+                )
+            if review:
+                _write_once(
+                    directory / "full.patch", material.full_diff.encode("utf-8")
                 )
             try:
                 agent = run_codex(
@@ -351,7 +419,9 @@ def _run_development(
                         phase=request.phase,
                         log_ref=_relative(run_dir, directory / "failure.log"),
                         process_terminated=error.raw is not None,
-                        effects_known=False,
+                        effects_known=review
+                        and error.raw is not None
+                        and snapshot(workspace, revision) == request.tree_before,
                     ),
                 )
                 _write_once(
@@ -361,6 +431,41 @@ def _run_development(
                 writer.regenerate_views()
                 return state
             _write_raw(directory, agent.raw, agent.final_output, secret_values)
+            if review:
+                tree = snapshot(workspace, revision)
+                try:
+                    verify_changes(
+                        workspace,
+                        request.tree_before,
+                        tree,
+                        task=task,
+                        phase=request.phase,
+                        secret_values=secret_values,
+                    )
+                    result = StepResult(
+                        **_header(request),
+                        response=agent.response,
+                        facts=ReviewFacts(
+                            ok=True,
+                            exit_code=agent.raw.exit_code,
+                            tree_after=tree,
+                            changed_files=[],
+                            scope_ok=True,
+                            review_mode="FULL",
+                        ),
+                        usage=agent.usage,
+                    )
+                    advance(store.load(), result)
+                except ValueError as error:
+                    state = _review_failure(
+                        writer, store, request, directory, str(error), tree
+                    )
+                    return state
+                path = directory / "result.json"
+                _write_once(path, (result.to_json() + "\n").encode("utf-8"))
+                state = writer.consume(path, current_tree=tree)
+                writer.regenerate_views()
+                continue
             gate = None
             skill_error = (
                 _skill_error(skill_manifest) if request.phase == "REFACTOR" else None
@@ -458,6 +563,68 @@ def _run_development(
             state = writer.consume(path, current_tree=tree)
             writer.regenerate_views()
         return state
+
+
+def _review_context(repo, run_dir, state, task, secrets):
+    history = read_history(state, run_dir / "steps")
+    development = [
+        result
+        for result in history
+        if result.phase in ("RED", "GREEN", "REFACTOR", "ASTRA_FIX", "OPUS_FIX")
+    ]
+    if not all(
+        any(result.phase == phase for result in development)
+        for phase in ("RED", "GREEN", "REFACTOR")
+    ):
+        raise RunConflictError(
+            "review requires accepted RED, GREEN and REFACTOR evidence"
+        )
+    refs = [ref for result in development for ref in result.facts.evidence_refs]
+    if not refs or any(
+        not (run_dir / ref).is_file()
+        or not (run_dir / ref).resolve().is_relative_to(run_dir)
+        for ref in refs
+    ):
+        raise RunConflictError("accepted development evidence is missing")
+    red = next(result for result in development if result.phase == "RED")
+    red_report = run_dir / "steps" / str(red.step_id) / "checks/new-test/pytest.json"
+    if _relative(run_dir, red_report) not in refs:
+        raise RunConflictError("accepted RED failure evidence is missing")
+    evidence = {
+        "development": [result.model_dump(mode="json") for result in development],
+        "red_report": json.loads(red_report.read_text()),
+    }
+    return ContextMaterial(
+        full_diff=build_scoped_patch(
+            repo, state.trees["base"], state.tree, task=task, secret_values=secrets
+        ).decode("utf-8"),
+        refactor_diff=build_scoped_patch(
+            repo,
+            state.trees["green"],
+            state.trees["refactor"],
+            task=task,
+            secret_values=secrets,
+        ).decode("utf-8"),
+        tdd_evidence=json.dumps(evidence, sort_keys=True),
+    ), list(dict.fromkeys(refs))
+
+
+def _review_failure(writer, store, request, directory, reason, tree):
+    _write_once(directory / "failure.log", reason.encode("utf-8"))
+    failure = StepFailure(
+        **_header(request),
+        failure=Failure(
+            code="REVIEW_FAILED",
+            phase=request.phase,
+            log_ref=_relative(store.run_dir, directory / "failure.log"),
+            process_terminated=True,
+            effects_known=tree == request.tree_before,
+        ),
+    )
+    _write_once(directory / "failure.json", failure.to_json().encode("utf-8"))
+    state = writer.save(advance(store.load(), failure))
+    writer.regenerate_views()
+    return state
 
 
 def _bind_inputs(
