@@ -45,6 +45,10 @@ elif phase == 'GREEN':
 elif phase == 'ASTRA':
     if mode == 'review-error':
         sys.exit(7)
+    if mode == 'review-wait':
+        import time
+        Path(args[args.index('--output-schema') + 1]).parent.joinpath('started').touch()
+        time.sleep(30)
     data = json.loads(prompt.split('BEGIN CONTEXT DATA (JSON)\\n')[1].split('\\nEND CONTEXT DATA')[0])
     if mode == 'review-change':
         Path('src/email_check.py').write_text('changed')
@@ -248,7 +252,28 @@ def project(tmp_path):
         fix=False,
         opus=False,
         validate=False,
+        full=False,
     ):
+        if full:
+            return controller.run_workflow(
+                store,
+                workspace,
+                revision,
+                baseline,
+                config,
+                task,
+                instructions,
+                staging_root=staging,
+                execute_agent=runner.run,
+                execute_validation=execute_validation,
+                agent_env=env | {"MODE": mode},
+                cli_version=SUPPORTED_VERSION,
+                opus_version=OPENCODE_VERSION,
+                max_context_bytes=100_000,
+                executable=str(helper),
+                opus_executable=str(opus_helper),
+                skill_manifest=manifest,
+            )
         if validate:
 
             def final_execute(argv):
@@ -959,3 +984,166 @@ def test_failed_opus_usage_preserves_recorded_increments(project):
     metrics = json.loads((store.run_dir / "metrics.json").read_text())
     assert metrics["usage_summary"] == report["usage_summary"]
     assert metrics["elapsed_ms"] == state.elapsed_ms
+
+
+def test_rl_27_full_controller_completes_without_manual_transitions(project):
+    store, _, _, run = project
+    state = run(full=True)
+    assert state.status == "READY_FOR_HUMAN_REVIEW"
+    assert state.counts.sessions == 5
+    assert [request.phase for request, _ in records(store, state)] == [
+        "RED",
+        "GREEN",
+        "REFACTOR",
+        "ASTRA",
+        "OPUS",
+        "VALIDATE",
+    ]
+    assert run(full=True) == state
+
+
+def test_rl_27_03_cli_cancel_stops_active_supervisor(project, capsys):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from badgerloop.cli import main
+
+    store, _, workspace, run = project
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(run, "review-wait", full=True)
+        deadline = time.monotonic() + 20
+        while not list((workspace.parent / "staging").glob("*/started")):
+            assert not future.done()
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        pending = store.load()
+        assert pending.phase == "ASTRA" and pending.pending
+        args = [str(store.run_id), "--runs-dir", str(store.run_dir.parent), "--json"]
+        assert main(["resume", *args]) == 7
+        assert main(["cancel", *args]) == 0
+        state = future.result(timeout=10)
+    assert state.status == "CANCELLED" and state.stop_reason == "CANCEL_REQUESTED"
+    assert state.counts.sessions == 4 and state.counts.OPUS == 0
+    assert (store.run_dir / "steps" / str(state.pending) / "failure.json").is_file()
+    assert main(["resume", *args]) == 6
+
+
+def test_rl_27_04_completed_cli_reads_offline(project, capsys):
+    from badgerloop.cli import main
+
+    store, _, _, run = project
+    state = run(full=True)
+    args = [str(store.run_id), "--runs-dir", str(store.run_dir.parent), "--json"]
+    for command in ("resume", "report", "metrics"):
+        assert main([command, *args]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["run_id"] == str(store.run_id)
+        assert store.load() == state
+
+
+def test_cli_run_end_to_end_with_offline_provider_standins(
+    project, monkeypatch, capsys
+):
+    import subprocess
+
+    import yaml
+
+    from badgerloop import runtime
+    from badgerloop.cli import main
+
+    _, source, _, _ = project
+    image = "python:3.12-slim"
+    try:
+        if subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        ).returncode:
+            pytest.skip("local isolation image unavailable")
+    except (OSError, subprocess.TimeoutExpired):
+        pytest.skip("local Docker unavailable")
+    fixtures = Path(__file__).parents[1] / "fixtures"
+    raw = yaml.safe_load((fixtures / "badgerloop.yaml").read_text())
+    raw.update(
+        repo=str(source),
+        runs_dir=str(source.parent / "cli-runs"),
+        workspace_dir=str(source.parent / "cli-workspaces"),
+    )
+    raw["validation"]["checks"] = []
+    config_path = source.parent / "cli.yaml"
+    config_path.write_text(yaml.safe_dump(raw))
+    for key, value in (
+        ("SOL_MODEL", "test-sol"),
+        ("ASTRA_MODEL", "test-astra"),
+        ("OPUS_MODEL", "test/opus"),
+    ):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        runtime,
+        "_probe",
+        lambda image, argv: {
+            "codex": SUPPORTED_VERSION,
+            "opencode": OPENCODE_VERSION,
+        }.get(argv[0], "available"),
+    )
+    runner = ProcessRunner()
+
+    def execute_agent(self, argv, *, cwd, env, **options):
+        helper = source.parent / (
+            "fake-opencode" if argv[0] == "opencode" else "fake-codex"
+        )
+        return runner.run(
+            [str(helper), *argv[1:]],
+            cwd=cwd,
+            env=env
+            | {
+                "MODE": "success",
+                "PATH": f"{Path(sys.executable).parent}:{os.defpath}",
+            },
+            **options,
+        )
+
+    def execute_validation(self, argv):
+        return runner.run(
+            [sys.executable, *argv[1:]],
+            cwd=self.workspace,
+            env={
+                "PATH": f"{Path(sys.executable).parent}:{os.defpath}",
+                "PYTHONPATH": str(self.workspace),
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            timeout=10,
+            output_bytes_per_stream=100000,
+        )
+
+    monkeypatch.setattr(runtime.DockerRuntime, "execute_agent", execute_agent)
+    monkeypatch.setattr(runtime.DockerRuntime, "execute_validation", execute_validation)
+    assert (
+        main(
+            [
+                "run",
+                "--config",
+                str(config_path),
+                "--task",
+                str(fixtures / "task.yaml"),
+                "--image",
+                image,
+                "--json",
+            ]
+        )
+        == 0
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert (
+        data["status"] == "READY_FOR_HUMAN_REVIEW" and data["counts"]["sessions"] == 5
+    )
+    store = StateStore(Path(raw["runs_dir"]) / data["run_id"])
+    state = store.load()
+    assert (store.run_dir / "final.patch").is_file()
+    assert (
+        main(["resume", data["run_id"], "--runs-dir", raw["runs_dir"], "--json"]) == 0
+    )
+    assert store.load() == state
+    assert run_git(source, "status", "--porcelain") == b""

@@ -218,3 +218,63 @@ with tempfile.TemporaryFile() as output:
     with isolated_workspace(config, revision, profile) as workspace:
         result = workspace.run("test", ["python", "-c", probe, str(credentials)])
         assert result.returncode == 0, result.stderr
+
+
+def test_cli_runtime_isolates_validation_and_agent_staging(project, docker_image):
+    from badgerloop.runtime import DockerRuntime
+    from badgerloop.storage.state import StateStore
+
+    config, revision = project
+    store = StateStore.create(config.runs_dir)
+    root = config.workspace_dir / str(store.run_id)
+    profile = IsolationProfile(config.isolation_profile, docker_image)
+    with isolated_workspace(config, revision, profile, retain=root) as workspace:
+        staging = root / "staging"
+        staging.mkdir()
+        runtime = DockerRuntime(store, config, workspace.path, staging, docker_image)
+        report = store.run_dir / "probe.json"
+        raw = runtime.execute_validation(
+            [
+                "python3",
+                "-c",
+                (
+                    "import os,sys,pathlib; assert not pathlib.Path(sys.argv[1]).exists(); "
+                    "assert not os.environ.get('OPENAI_API_KEY'); "
+                    "pathlib.Path(sys.argv[2].split('=',1)[1]).write_text('{}')"
+                ),
+                str(store.run_dir / "state.json"),
+                f"--badgerloop-report={report}",
+            ]
+        )
+        assert raw.ok, raw.stderr
+        assert report.read_text() == "{}"
+        stage = staging / "agent"
+        stage.mkdir()
+        script = stage / "probe.py"
+        script.write_text(
+            "import pathlib,sys\n"
+            "assert not pathlib.Path(sys.argv[1]).exists()\n"
+            "try:\n    pathlib.Path('email.py').write_text('unexpected')\n"
+            "except OSError:\n    pass\n"
+            "else:\n    raise AssertionError('reviewer could write source')\n"
+            "pathlib.Path(sys.argv[sys.argv.index('--output-schema')+1]).write_text('{}')\n"
+        )
+        raw = runtime.execute_agent(
+            [
+                "python3",
+                str(script),
+                str(store.run_dir / "state.json"),
+                "--output-schema",
+                str(stage / "schema.json"),
+                "--sandbox",
+                "read-only",
+            ],
+            cwd=workspace.path,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp"},
+            timeout=10,
+            output_bytes_per_stream=10000,
+        )
+        assert raw.ok, raw.stderr
+        assert (stage / "schema.json").read_text() == "{}"
+        assert runtime.stopped()
+    assert workspace.path.exists()

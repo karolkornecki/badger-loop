@@ -86,7 +86,9 @@ def _apply_failure(state: RunState, receipt: StepFailure) -> None:
     if receipt.phase != "VALIDATE":
         state.usage = add_run_usage(state.usage, receipt.usage)
     state.stop_reason = failure.code
-    if failure.process_terminated and failure.effects_known:
+    if failure.code == "CANCEL_REQUESTED" and failure.process_terminated:
+        state.status = "CANCELLED"
+    elif failure.process_terminated and failure.effects_known:
         state.status = "FAILED"
     else:
         state.status = "RECOVERY_REQUIRED"

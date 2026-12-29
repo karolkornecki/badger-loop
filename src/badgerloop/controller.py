@@ -73,6 +73,128 @@ from badgerloop.workspace.git import changes, create_patch, snapshot, verify_pat
 from badgerloop.workspace.scope import ScopeError, build_scoped_patch, verify_changes
 
 
+@contextmanager
+def supervisor_lock(store: StateStore) -> Iterator[None]:
+    """Serialize full-run supervisors while allowing status and cancel reads."""
+    fd = os.open(
+        store.run_dir / "supervisor.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise BusyError("run supervisor is locked") from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def run_workflow(
+    store: StateStore,
+    workspace: Path,
+    revision: str,
+    baseline: Baseline,
+    config: Config,
+    task: Task,
+    instructions: InstructionManifest,
+    **options,
+) -> RunState:
+    """Drive every phase through the existing durable entry points."""
+    with supervisor_lock(store):
+        return _run_workflow(
+            store, workspace, revision, baseline, config, task, instructions, **options
+        )
+
+
+def _run_workflow(
+    store,
+    workspace,
+    revision,
+    baseline,
+    config,
+    task,
+    instructions,
+    *,
+    staging_root,
+    execute_agent,
+    execute_validation,
+    agent_env,
+    cli_version,
+    opus_version,
+    max_context_bytes,
+    skill_manifest,
+    executable="codex",
+    opus_executable="opencode",
+    secret_values=(),
+    previous_process_stopped=False,
+):
+    state = store.load()
+    versions = {"codex": cli_version, "opencode": opus_version}
+    if state.status == "RUNNING" and state.phase != "PREFLIGHT":
+        with store.locked() as writer, _workspace_lock(workspace):
+            state = writer.resume(
+                current_tree=snapshot(workspace, revision),
+                previous_process_stopped=previous_process_stopped,
+                config_digest=config.digest,
+                task_digest=task.digest,
+                instructions_digest=instructions.digest,
+                skills_digest=skill_manifest.digest,
+                cli_versions={key: versions[key] for key in state.cli_versions},
+            )
+    common = {
+        "staging_root": staging_root,
+        "execute_agent": execute_agent,
+        "execute_validation": execute_validation,
+        "agent_env": agent_env,
+        "max_context_bytes": max_context_bytes,
+        "secret_values": secret_values,
+        "skill_manifest": skill_manifest,
+    }
+    args = (store, workspace, revision, baseline, config, task, instructions)
+    while state.status == "RUNNING":
+        if (store.run_dir / "cancel.request").exists():
+            with store.locked() as writer:
+                state = writer.save(
+                    state.model_copy(
+                        update={
+                            "status": "CANCELLED",
+                            "stop_reason": "CANCEL_REQUESTED",
+                        }
+                    )
+                )
+            break
+        if state.phase == "VALIDATE":
+            state = run_validate(
+                *args,
+                execute_validation=execute_validation,
+                skill_manifest=skill_manifest,
+                secret_values=secret_values,
+            )
+            break
+        action = {
+            "PREFLIGHT": run_red_green,
+            "RED": run_red_green,
+            "GREEN": run_red_green,
+            "REFACTOR": run_refactor,
+            "ASTRA": run_astra,
+            "OPUS": run_opus,
+            "ASTRA_FIX": run_fix,
+            "OPUS_FIX": run_fix,
+        }[state.phase]
+        current = state
+        state = action(
+            *args,
+            **common,
+            cli_version=opus_version if state.phase == "OPUS" else cli_version,
+            executable=opus_executable if state.phase == "OPUS" else executable,
+        )
+        if state == current:
+            raise RunConflictError("controller made no progress")
+    if state.status != "RUNNING":
+        render_report(store)
+    return state
+
+
 def run_red_green(
     store: StateStore,
     workspace: Path,
@@ -786,7 +908,13 @@ def _run_development(
                     usage=usage,
                     elapsed_ms=_elapsed_ms(started),
                     failure=Failure(
-                        code="OPENCODE_FAILED" if opus else "CODEX_FAILED",
+                        code=(
+                            "CANCEL_REQUESTED"
+                            if error.raw is not None and error.raw.reason == "cancelled"
+                            else "OPENCODE_FAILED"
+                            if opus
+                            else "CODEX_FAILED"
+                        ),
                         phase=request.phase,
                         log_ref=_relative(run_dir, directory / "failure.log"),
                         process_terminated=error.raw is not None,
