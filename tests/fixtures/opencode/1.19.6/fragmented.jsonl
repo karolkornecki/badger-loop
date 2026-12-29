@@ -1,0 +1,4 @@
+{"type":"step_start","timestamp":1,"sessionID":"ses_review","part":{"id":"prt_start","sessionID":"ses_review","messageID":"msg_final","type":"step-start"}}
+{"type":"text","timestamp":2,"sessionID":"ses_review","part":{"id":"prt_text_1","sessionID":"ses_review","messageID":"msg_final","type":"text","text":"{\"verdict\":\"APPRO","time":{"start":1,"end":2}}}
+{"type":"text","timestamp":3,"sessionID":"ses_review","part":{"id":"prt_text_2","sessionID":"ses_review","messageID":"msg_final","type":"text","text":"VED\",\"decisions\":[],\"new\":[]}","time":{"start":2,"end":3}}}
+{"type":"step_finish","timestamp":4,"sessionID":"ses_review","part":{"id":"prt_finish","sessionID":"ses_review","messageID":"msg_final","type":"step-finish","reason":"stop","cost":0.01,"tokens":{"input":10,"output":5,"reasoning":2,"cache":{"read":3,"write":1}}}}
