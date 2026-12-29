@@ -418,6 +418,37 @@ def verify_fix(
     )
 
 
+def verify_final(
+    repo: Path,
+    revision: str,
+    baseline: Baseline,
+    approved_tree: str,
+    test_id: str,
+    task: Task,
+    argv: Sequence[str],
+    evidence_dir: Path,
+    execute: Callable[[Sequence[str]], RawRun],
+    *,
+    checks: Sequence[Sequence[str]] = (),
+    secret_values: Sequence[str] = (),
+) -> FixGate:
+    """Run fresh validation against the exact approved tree."""
+    return _verify_regression(
+        repo,
+        revision,
+        baseline,
+        approved_tree,
+        test_id,
+        task,
+        argv,
+        evidence_dir,
+        execute,
+        phase="VALIDATE",
+        checks=checks,
+        secret_values=secret_values,
+    )
+
+
 def _verify_regression(
     repo: Path,
     revision: str,
@@ -429,7 +460,7 @@ def _verify_regression(
     evidence_dir: Path,
     execute: Callable[[Sequence[str]], RawRun],
     *,
-    phase: Literal["GREEN", "REFACTOR"] | FixPhase,
+    phase: Literal["GREEN", "REFACTOR", "VALIDATE"] | FixPhase,
     verdict: Literal["REFACTORED", "NO_CHANGE"] | None = None,
     checks: Sequence[Sequence[str]] = (),
     secret_values: Sequence[str] = (),
@@ -450,6 +481,7 @@ def _verify_regression(
             "REFACTOR": RefactorGate,
             "ASTRA_FIX": FixGate,
             "OPUS_FIX": FixGate,
+            "VALIDATE": FixGate,
         }[phase]
         result = gate_type(
             status,

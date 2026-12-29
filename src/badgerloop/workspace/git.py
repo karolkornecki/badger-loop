@@ -130,6 +130,30 @@ def create_patch(repo: Path, baseline: str, tree: str) -> bytes:
     )
 
 
+def verify_patch(repo: Path, baseline: str, patch: bytes, expected_tree: str) -> None:
+    """Verify reconstruction in a temporary baseline index, without writing files."""
+    _check_workspace(repo)
+    with _temporary_index(repo) as index:
+        _verify_patch_index(repo, baseline, patch, expected_tree, index)
+
+
+def _verify_patch_index(repo, baseline, patch, expected_tree, index):
+    run_git(repo, "read-tree", baseline, index=index)
+    if patch:
+        run_git(
+            repo,
+            "apply",
+            "--cached",
+            "--whitespace=nowarn",
+            "-",
+            index=index,
+            data=patch,
+        )
+    tree = run_git(repo, "write-tree", index=index).decode("ascii").strip()
+    if tree != _object_id(expected_tree):
+        raise GitError("patch does not reproduce the expected tree")
+
+
 def apply_patch(repo: Path, baseline: str, patch: bytes, expected_tree: str) -> None:
     """Verify a patch and apply it to a clean copy without changing its index."""
     _check_workspace(repo)
@@ -145,20 +169,7 @@ def apply_patch(repo: Path, baseline: str, patch: bytes, expected_tree: str) -> 
         raise GitError("patch destination must be a clean copy of the baseline")
 
     with _temporary_index(repo) as index:
-        run_git(repo, "read-tree", baseline, index=index)
-        if patch:
-            run_git(
-                repo,
-                "apply",
-                "--cached",
-                "--whitespace=nowarn",
-                "-",
-                index=index,
-                data=patch,
-            )
-        tree = run_git(repo, "write-tree", index=index).decode("ascii").strip()
-        if tree != _object_id(expected_tree):
-            raise GitError("patch does not reproduce the expected tree")
+        _verify_patch_index(repo, baseline, patch, expected_tree, index)
         if patch:
             run_git(repo, "read-tree", baseline, index=index)
             run_git(repo, "update-index", "--refresh", index=index)

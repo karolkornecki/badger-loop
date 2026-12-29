@@ -236,7 +236,44 @@ def project(tmp_path):
     )
     assert baseline.ok
 
-    def run(mode="success", *, refactor=False, astra=False, fix=False, opus=False):
+    def run(
+        mode="success",
+        *,
+        refactor=False,
+        astra=False,
+        fix=False,
+        opus=False,
+        validate=False,
+    ):
+        if validate:
+
+            def final_execute(argv):
+                if mode == "validation-edit":
+                    (workspace / "src/email_check.py").write_text(
+                        "def is_valid_email(value):\n    return False\n"
+                    )
+                raw = execute_validation(argv)
+                if (
+                    mode == "validation-fail"
+                    and "--collect-only" not in argv
+                    and not any(arg.startswith("--badgerloop-node-id") for arg in argv)
+                ):
+                    return type(raw)(
+                        1, raw.stdout, raw.stderr, raw.elapsed_ms, raw.reason
+                    )
+                return raw
+
+            return controller.run_validate(
+                store,
+                workspace,
+                revision,
+                baseline,
+                config,
+                task,
+                instructions,
+                execute_validation=final_execute,
+                skill_manifest=manifest,
+            )
         if opus:
             action = controller.run_opus
         elif fix:
@@ -781,3 +818,100 @@ def test_opus_failure_cannot_grant_approval(project, mode, status, reason):
     assert state.counts.OPUS == 1
     assert (store.run_dir / "steps" / str(state.pending) / "failure.json").is_file()
     assert run(opus=True) == state
+
+
+def test_rl_24_01_final_validation_creates_reproducible_patch_and_report(project):
+    from badgerloop.workspace.git import apply_patch, snapshot
+
+    store, source, _, run = project
+    run()
+    run(refactor=True)
+    run(astra=True)
+    approved = run(opus=True)
+    state = run(validate=True)
+
+    assert state.status == "READY_FOR_HUMAN_REVIEW"
+    assert state.tree == state.trees["final"] == approved.approval.tree
+    assert state.counts == approved.counts
+    request, result = records(store, state)[-1]
+    assert request.phase == "VALIDATE" and result.facts.suite_passed
+    report = json.loads((store.run_dir / "report.json").read_text())
+    assert report["status"] == state.status
+    assert report["final_tree"] == state.tree
+    assert report["counts"]["sessions"] == 5
+    assert (
+        (store.run_dir / "report.md").read_text().startswith("# READY_FOR_HUMAN_REVIEW")
+    )
+    copy = source.parent / "reconstructed"
+    run_git(source, "clone", "--no-local", "--", str(source), str(copy))
+    apply_patch(
+        copy,
+        state.base_commit,
+        (store.run_dir / "final.patch").read_bytes(),
+        state.tree,
+    )
+    assert snapshot(copy, state.base_commit) == state.tree
+    assert run(validate=True) == state
+
+
+@pytest.mark.parametrize(
+    "mode", ["missing-red", "external-edit", "validation-edit", "validation-fail"]
+)
+def test_rl_24_02_to_04_final_validation_withholds_success(project, mode):
+    store, _, workspace, run = project
+    run()
+    run(refactor=True)
+    run(astra=True)
+    approved = run(opus=True)
+    if mode == "missing-red":
+        red = records(store, approved)[0][0]
+        (
+            store.run_dir / "steps" / str(red.step_id) / "checks/new-test/pytest.json"
+        ).unlink()
+    elif mode == "external-edit":
+        (workspace / "src/email_check.py").write_text("changed")
+    state = run(mode, validate=True)
+    assert state.status == (
+        "RECOVERY_REQUIRED"
+        if mode in ("external-edit", "validation-edit")
+        else "FAILED"
+    )
+    assert state.tree == approved.tree and "final" not in state.trees
+    report = json.loads((store.run_dir / "report.json").read_text())
+    assert report["status"] == state.status
+    assert report["last_verified_tree"] == approved.tree
+    assert (store.run_dir / "last-verified.patch").is_file()
+    assert not (store.run_dir / "final.patch").exists()
+    if mode in ("validation-edit", "validation-fail"):
+        _, result = records(store, state)[-1]
+        assert result.phase == "VALIDATE" and not result.facts.ok
+        assert result.facts.evidence_refs
+    if mode == "missing-red":
+        assert report["missing_evidence"]
+
+
+def test_rl_24_05_report_failure_can_be_regenerated_without_execution(
+    project, monkeypatch
+):
+    from badgerloop.report import render_report
+
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    run(astra=True)
+    approved = run(opus=True)
+
+    def fail(_store):
+        raise OSError("report delivery failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "render_report", fail)
+        with pytest.raises(OSError, match="report delivery"):
+            run(validate=True)
+    state = store.load()
+    assert state.status == "READY_FOR_HUMAN_REVIEW"
+    assert state.counts == approved.counts
+    report = render_report(store)
+    assert report["status"] == state.status
+    assert (store.run_dir / "report.md").is_file()
+    assert store.load() == state
