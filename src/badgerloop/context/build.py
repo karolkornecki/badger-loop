@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from badgerloop.config import Task
 from badgerloop.context._files import ContextError
 from badgerloop.context.instructions import InstructionManifest
+from badgerloop.domain.findings import is_open
 from badgerloop.domain.models import (
     AgentPhase,
     RecordedFinding,
-    ReviewDecision,
     StepRequest,
     export_role_schemas,
 )
@@ -175,14 +175,6 @@ def _open_findings(findings: list[RecordedFinding]) -> list[dict]:
         if finding.id in seen:
             raise ContextError(f"duplicate finding ID: {finding.id}")
         seen.add(finding.id)
-        last_decision = next(
-            (
-                entry
-                for entry in reversed(finding.history)
-                if isinstance(entry, ReviewDecision)
-            ),
-            None,
-        )
-        if last_decision is None or last_decision.action != "CLOSE":
+        if is_open(finding):
             result.append(finding.model_dump(mode="json"))
     return result

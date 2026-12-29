@@ -171,12 +171,25 @@ def export_role_schemas() -> dict[SchemaRole, dict[str, object]]:
     return {role: model.model_json_schema() for role, model in _ROLE_MODELS.items()}
 
 
+class RecordedReviewDecision(ReviewDecision):
+    author: ReviewPhase
+    round: ReviewRound
+    tree: GitObjectId
+
+
+class RecordedFixAnswer(FixAnswer):
+    author: Literal["SOL"] = "SOL"
+    tree: GitObjectId
+
+
 class RecordedFinding(Finding):
     id: Description
     author: ReviewPhase
     round: ReviewRound
     tree: GitObjectId
-    history: list[FixAnswer | ReviewDecision]
+    history: list[
+        RecordedReviewDecision | RecordedFixAnswer | FixAnswer | ReviewDecision
+    ]
 
 
 class Approval(_ProtocolModel):
