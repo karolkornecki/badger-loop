@@ -103,7 +103,8 @@ def _apply_result(state: RunState, receipt: StepResult) -> None:
 
 def _apply_red(state: RunState, facts: RedFacts) -> None:
     verified_test = (
-        facts.added_ids == [facts.test_id]
+        facts.test_id is not None
+        and facts.added_ids == [facts.test_id]
         and not facts.removed_ids
         and bool(facts.evidence_refs)
         and facts.tree_after != state.tree

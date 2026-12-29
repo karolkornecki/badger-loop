@@ -290,7 +290,7 @@ class Facts(_ProtocolModel):
 
 
 class RedFacts(Facts):
-    test_id: Description
+    test_id: Description | None
     added_ids: list[Description]
     removed_ids: list[Description]
     expected_failure: bool
