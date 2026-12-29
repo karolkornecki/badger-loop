@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -105,9 +105,13 @@ class IsolatedWorkspace:
 
 @contextmanager
 def isolated_workspace(
-    config: Config, revision: str, profile: IsolationProfile
+    config: Config,
+    revision: str,
+    profile: IsolationProfile,
+    *,
+    retain: Path | None = None,
 ) -> Iterator[IsolatedWorkspace]:
-    """Prepare a private copy of a verified commit and remove it on exit."""
+    """Prepare a private copy, retaining it only at an explicit run path."""
     source = config.repo.resolve()
     destination = config.workspace_dir.resolve()
     if destination.is_relative_to(source):
@@ -135,7 +139,19 @@ def isolated_workspace(
     )
     image = _local_image(config, profile)
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="badgerloop-", dir=destination) as directory:
+    if retain is not None:
+        retain = retain.resolve()
+        if retain.parent != destination:
+            raise PreflightError(
+                "retained copy must be a direct child of the workspace directory"
+            )
+        retain.mkdir(mode=0o700)
+    manager = (
+        TemporaryDirectory(prefix="badgerloop-", dir=destination)
+        if retain is None
+        else nullcontext(retain)
+    )
+    with manager as directory:
         root = Path(directory)
         copy = root / "source"
         _git(

@@ -18,10 +18,20 @@ def render_report(store: StateStore) -> dict:
     with store.locked():
         state = store.load()
         root = store.run_dir
-        task = json.loads((root / "task.json").read_text())
-        config = json.loads((root / "config.json").read_text())
+        task = (
+            json.loads((root / "task.json").read_text())
+            if (root / "task.json").is_file()
+            else {}
+        )
+        config = (
+            json.loads((root / "config.json").read_text())
+            if (root / "config.json").is_file()
+            else {}
+        )
         handoff_path = root / "handoff.json"
         handoff = json.loads(handoff_path.read_text()) if handoff_path.is_file() else {}
+        runtime_path = root / "runtime.json"
+        runtime = json.loads(runtime_path.read_text()) if runtime_path.is_file() else {}
         patch = None
         if (
             handoff.get("tree") == state.tree
@@ -37,7 +47,7 @@ def render_report(store: StateStore) -> dict:
         for result in history:
             directory = root / "steps" / str(result.step_id)
             request = StepRequest.from_json((directory / "request.json").read_text())
-            model = config["models"].get(request.model_alias, {})
+            model = config.get("models", {}).get(request.model_alias, {})
             data = result.model_dump(mode="json")
             data.update(model=model.get("model_id"), round=request.round)
             refs = getattr(result.facts, "evidence_refs", [])
@@ -49,7 +59,7 @@ def render_report(store: StateStore) -> dict:
         if failure is not None:
             directory = root / "steps" / str(failure.step_id)
             request = StepRequest.from_json((directory / "request.json").read_text())
-            model = config["models"].get(request.model_alias, {})
+            model = config.get("models", {}).get(request.model_alias, {})
             entry = failure.model_dump(mode="json")
             entry.update(model=model.get("model_id"), round=request.round)
             phases.append(entry)
@@ -85,7 +95,7 @@ def render_report(store: StateStore) -> dict:
         }
         data = state.model_dump(mode="json") | {
             "task": task,
-            "workspace": handoff.get("workspace"),
+            "workspace": handoff.get("workspace", runtime.get("workspace")),
             "final_tree": state.trees.get("final"),
             "last_verified_tree": state.tree,
             "files": handoff.get("files", []),

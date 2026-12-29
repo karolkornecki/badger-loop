@@ -102,3 +102,7 @@ expected_red:
 ```
 
 This task targets the [end-to-end example project](testing.md#first-end-to-end-example). Match the failure signature to the stable output and version of the test runner. Paths are exact names relative to the project root. The first version accepts no globs. The lists are disjoint. Expanding the scope or changing the expected failure requires a newly approved task definition. The id field is a label, and the controller generates its own run_id.
+
+For the Linux container runtime, provide a locally installed, operator-approved image containing the pinned Codex and OpenCode CLIs, Git, the configured Python test runner, and required check executables. Select it with `--image IMAGE` or `BADGERLOOP_IMAGE`; otherwise the isolation profile name is used as the local image name. No image is pulled automatically. Provider credentials are passed only to agent containers through the supported provider environment variables. Additional approved provider variable names can be listed in `BADGERLOOP_PROVIDER_ENV` (comma separated). Validation containers run offline with no provider credentials.
+
+Read commands locate run directories using `--runs-dir PATH`, `BADGERLOOP_RUNS_DIR`, or the configured runs directory. Completed runs remain available for offline report and metrics generation.
