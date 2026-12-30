@@ -1,0 +1,25 @@
+{
+  "approved": false,
+  "human_decision": null,
+  "expected_pairs": ["email-empty-cold"],
+  "runs": [
+    {
+      "pair_id": "email-empty-cold",
+      "variant": "baseline",
+      "run_dir": "./private-runs/BASELINE_RUN_ID",
+      "accepted": null,
+      "regression": null,
+      "cache_condition": "cold",
+      "complexity": "low"
+    },
+    {
+      "pair_id": "email-empty-cold",
+      "variant": "compact",
+      "run_dir": "./private-runs/COMPACT_RUN_ID",
+      "accepted": null,
+      "regression": null,
+      "cache_condition": "cold",
+      "complexity": "low"
+    }
+  ]
+}

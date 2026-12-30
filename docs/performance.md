@@ -76,3 +76,21 @@ Use `badgerloop report RUN_ID --rates rates.json --format json` to attach an ope
 The recorded schedule is used for later offline report regeneration. Subscription billing, absent category rates and incomplete usage produce null cost estimates with a reason. Measured provider usage and local-check timings are reported separately from estimated costs.
 
 Repeated Astra reviews can opt into delta input with `review.astra_delta: true`. The controller records the selected baseline tree and diff in the frozen request. A delta requires a previous accepted Astra review followed by a verified FIX, an available previous tree, and changes confined to existing Python implementation files with unchanged declarations, public documentation and imports. Changes to declarations, imports, file boundaries or uncertain comparisons select FULL. Opus always receives the original baseline diff. At the soft token threshold, compact prompts omit receipt bookkeeping and insignificant JSON whitespace while preserving the applicable instructions, full required diff or selected delta, evidence and open disputes.
+
+### RL-36 paired pilot comparison
+
+Use [the pilot manifest example](../examples/pilot/manifest.example.json) to record the agreed dataset. Give each task and cache condition a unique `pair_id` in `expected_pairs`, including trials that have yet to run. Include 20–30 distinct tasks across low, medium and high complexity. The sample contains one illustrative pair and no measured results.
+
+For each pair, start two independently bounded runs against the same source revision, task, models, skill contents, image, CLI versions, review limits, validation commands, hard token and time budgets. The baseline uses `soft_tokens` equal to `hard_tokens` with Astra delta, session reuse, parallel checks and cached checks disabled. The compact profile uses the agreed lower `soft_tokens` threshold and agreed experimental flags. Use consistent variant settings across the dataset. Record cold and warm cache conditions separately. Before any provider execution, obtain the approved usage budget and dataset.
+
+After each run, generate its report with the same operator-provided rate schedule if available. Add its private run directory, cache condition and complexity to the manifest. Record `accepted` and `regression` as booleans only following human review. Keep unknown decisions as `null`. The run's controller status and actual measured usage come from its frozen artifacts. `approved` records separate pilot approval. Set `human_decision` to `baseline` or `compact` only after the human has reviewed the results.
+
+Compute the report without model requests or changes to the runs:
+
+```bash
+uv run --locked python -m badgerloop.accounting.pilot /path/to/private/pilot.json
+```
+
+The comparison validates task and revision identity, frozen configuration and skill content. It counts missing pairs, reports incomparable inputs and excludes those trials from conclusions. Time is the measured controller elapsed time in seconds. Resource statistics use complete provider token totals and compatible cost estimates only. Each metric uses paired observations, with missing counts and percentages. The output reports median, nearest-rank p95, costs per human-accepted task, status and review-round distributions, acceptances and regressions, overall and by cache condition.
+
+The default stays `baseline` until all expected trials are comparable, quality evidence is complete, no compact run introduces a regression or loses a baseline acceptance or completion, and a complete paired metric improves across the approved pilot. A human must then choose `compact` for the report to recommend that default. The command records this decision in its output without modifying configuration. Live pilot evidence and a human decision remain pending until the approved trials are performed.

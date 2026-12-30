@@ -1616,3 +1616,54 @@ def test_rl_34_02_03_04_review_resumption_is_explicit_and_counts_rounds(
         assert second[0].resume_session is None
         assert first[1].facts.session is None
         assert second[1].facts.session is None
+
+
+def test_rl_36_02_compare_actual_offline_run_reports(offline_cli, capsys):
+    import yaml
+
+    from badgerloop.accounting.pilot import main as compare
+
+    start, _, read, _, _, source = offline_cli
+    config = source.parent / "cli.yaml"
+    settings = yaml.safe_load(config.read_text())
+    settings["budget"]["soft_tokens"] = settings["budget"]["hard_tokens"]
+    config.write_text(yaml.safe_dump(settings))
+    assert start() == 0
+    baseline, _, _ = read()
+    settings["budget"]["soft_tokens"] = 1
+    config.write_text(yaml.safe_dump(settings))
+    assert start() == 0
+    compact, _, _ = read()
+    manifest = source.parent / "pilot.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "approved": False,
+                "expected_pairs": ["email-empty"],
+                "runs": [
+                    {
+                        "pair_id": "email-empty",
+                        "variant": variant,
+                        "run_dir": str(store.run_dir),
+                        "accepted": True,
+                        "regression": False,
+                        "cache_condition": "cold",
+                        "complexity": "low",
+                    }
+                    for variant, store in [("baseline", baseline), ("compact", compact)]
+                ],
+            }
+        )
+    )
+    compare([str(manifest)])
+    first = capsys.readouterr().out
+    compare([str(manifest)])
+    assert capsys.readouterr().out == first
+    summary = json.loads(first)
+    assert summary["comparable_pairs"] == 1
+    assert summary["overall"]["baseline"]["accepted"] == 1
+    assert summary["overall"]["compact"]["accepted"] == 1
+    assert summary["overall"]["baseline"]["tokens"]["count"] == 1
+    assert summary["overall"]["compact"]["tokens"]["count"] == 1
+    assert summary["overall"]["compact"]["missing"]["cost"] == 1
+    assert summary["default_profile"] == "baseline"
