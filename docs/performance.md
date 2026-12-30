@@ -74,3 +74,5 @@ Use `badgerloop report RUN_ID --rates rates.json --format json` to attach an ope
 ```
 
 The recorded schedule is used for later offline report regeneration. Subscription billing, absent category rates and incomplete usage produce null cost estimates with a reason. Measured provider usage and local-check timings are reported separately from estimated costs.
+
+Repeated Astra reviews can opt into delta input with `review.astra_delta: true`. The controller records the selected baseline tree and diff in the frozen request. A delta requires a previous accepted Astra review followed by a verified FIX, an available previous tree, and changes confined to existing Python implementation files with unchanged declarations, public documentation and imports. Changes to declarations, imports, file boundaries or uncertain comparisons select FULL. Opus always receives the original baseline diff. At the soft token threshold, compact prompts omit receipt bookkeeping and insignificant JSON whitespace while preserving the applicable instructions, full required diff or selected delta, evidence and open disputes.

@@ -31,7 +31,7 @@ FIX = (
 
 REVIEW = (
     "Keep the working copy read-only. "
-    "Review the full baseline diff, TDD evidence, refactoring diff, standards, and open findings. "
+    "Review TDD evidence, repository standards, and open findings. "
     "Supply concrete evidence for every new finding and an explicit CLOSE or KEEP decision for every open blocking finding. "
     "APPROVED requires zero open blockers after your decisions; CHANGES_REQUIRED requires at least one. "
     "Preserve advisory findings."
@@ -59,15 +59,18 @@ TEMPLATES: dict[AgentPhase, PromptTemplate] = {
         "Describe the difference from GREEN or give evidence for NO_CHANGE.",
     ),
     "ASTRA": PromptTemplate(
-        1,
+        2,
         "REVIEW",
-        REVIEW
-        + " Review correctness, test quality, regressions and conformance to the task.",
+        REVIEW + " For FULL review, inspect the full baseline and refactoring diffs. "
+        "For DELTA review, inspect the changes from the previous reviewed tree and SOL's answers. "
+        "Read the current full source from the read-only working copy as needed. "
+        "Review correctness, test quality, regressions and conformance to the task.",
     ),
     "OPUS": PromptTemplate(
-        1,
+        2,
         "REVIEW",
-        REVIEW + " Independently evaluate Astra’s decisions and remaining disputes. "
+        REVIEW + " Review the full baseline and refactoring diffs. "
+        "Independently evaluate Astra’s decisions and remaining disputes. "
         "Approve only after a full review of the current tree.",
     ),
     "ASTRA_FIX": PromptTemplate(1, "FIX", FIX),

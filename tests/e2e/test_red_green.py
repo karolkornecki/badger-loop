@@ -92,6 +92,9 @@ elif phase == 'FIX':
             answer['reason'] = 'Frozen test change required'
     elif mode == 'fix-no-change':
         response['answers'][0]['action'] = 'FIXED'
+    elif mode == 'fix-api-change':
+        response['answers'][0]['action'] = 'FIXED'
+        Path('src/email_check.py').write_text('def is_valid_email(value, extra=None):\\n    return bool(value)\\n')
     elif mode == 'fix-missing':
         response['answers'].pop()
     elif mode.startswith('matrix-'):
@@ -187,7 +190,7 @@ if mode == 'opus-usage-error':
 
 
 @pytest.fixture
-def project(tmp_path):
+def project(tmp_path, request):
     source = tmp_path / "source"
     source.mkdir()
     run_git(source, "init", "-q")
@@ -254,6 +257,10 @@ def project(tmp_path):
             ),
         }
     )
+    if getattr(request, "param", False):
+        config = config.model_copy(
+            update={"review": config.review.model_copy(update={"astra_delta": True})}
+        )
     instructions = collect_instructions(
         workspace, (*task.test_paths, *task.production_paths)
     )
@@ -292,6 +299,7 @@ def project(tmp_path):
         opus=False,
         validate=False,
         full=False,
+        max_context_bytes=100_000,
     ):
         if full:
             return controller.run_workflow(
@@ -308,7 +316,7 @@ def project(tmp_path):
                 agent_env=env | {"MODE": mode},
                 cli_version=SUPPORTED_VERSION,
                 opus_version=OPENCODE_VERSION,
-                max_context_bytes=100_000,
+                max_context_bytes=max_context_bytes,
                 executable=str(helper),
                 opus_executable=str(opus_helper),
                 secret_values=("dummy-sensitive-value",)
@@ -368,7 +376,7 @@ def project(tmp_path):
             execute_validation=execute_validation,
             agent_env=env | {"MODE": mode},
             cli_version=OPENCODE_VERSION if opus else SUPPORTED_VERSION,
-            max_context_bytes=100_000,
+            max_context_bytes=max_context_bytes,
             executable=str(opus_helper if opus else helper),
             skill_manifest=manifest,
         )
@@ -1474,3 +1482,52 @@ def test_rl_30_05_report_exports_provider_phase_rows_and_local_checks(project):
     assert benchmark["rate_schedule"]["version"] == "example-v1"
     assert render_report(store) == report
     assert store.load() == state
+
+
+@pytest.mark.parametrize("project", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("fix_mode", "expected"), [("fix-mixed", "DELTA"), ("fix-api-change", "FULL")]
+)
+def test_rl_31_02_03_repeat_astra_uses_verified_delta_or_full_fallback(
+    project, fix_mode, expected
+):
+    store, _, _, run = project
+    run()
+    run(refactor=True)
+    first = run("matrix-2-1", astra=True)
+    assert first.phase == "ASTRA_FIX"
+    reviewed_tree = first.tree
+    fixed = run(fix_mode, fix=True)
+    assert fixed.phase == "ASTRA" and fixed.tree != reviewed_tree
+    state = run("matrix-2-1", astra=True)
+    assert state.phase == "OPUS" and state.counts.ASTRA == 2
+    request, result = records(store, state)[-1]
+    assert request.review_mode == result.facts.review_mode == expected
+    assert request.review_base_tree == (
+        reviewed_tree if expected == "DELTA" else state.trees["base"]
+    )
+    directory = store.run_dir / "steps" / str(request.step_id)
+    prompt = (directory / "prompt.txt").read_text()
+    data = json.loads(
+        prompt.split("BEGIN CONTEXT DATA (JSON)\n")[1].split("\nEND CONTEXT DATA")[0]
+    )
+    assert "FIXED" in prompt
+    assert "read-only" in prompt
+    if expected == "DELTA":
+        patch = (store.run_dir / request.diff_ref).read_text()
+        assert data["delta_diff"] == patch and "full_diff" not in data
+        assert "return bool(value)" in patch and "return True" not in patch
+    else:
+        assert data["full_diff"] and "return True" in data["full_diff"]
+    assert run(opus=True).phase == "VALIDATE"
+
+
+def test_rl_31_05_oversized_review_stops_before_reservation(project):
+    store, _, _, run = project
+    run()
+    before = run(refactor=True)
+    state = run(astra=True, max_context_bytes=100)
+    assert state.status == "FAILED" and state.stop_reason == "CONTEXT_LIMIT"
+    assert state.counts == before.counts and state.pending is None
+    assert state.history == before.history
+    assert (store.run_dir / "context-error.log").is_file()
