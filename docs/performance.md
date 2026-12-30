@@ -49,3 +49,28 @@ Use fresh sessions by default. A later experiment may resume sessions only for t
 ### Measurement plan
 
 Collect 20–30 comparable tasks across at least three complexity levels. Use the same revisions, models, budgets, and criteria in the control and optimized variants. The experiment requires separate approval of usage. Report the median, nearest-rank p95, distribution of review rounds, percentage of missing data, number of human acceptances, regressions, and cost per accepted task. Report cold-cache and warm-cache results separately. The previously discussed 30–40% range is a hypothesis. Claim savings only after measuring them. Enable an optimization only if it preserves correctness and all required checks.
+
+### Versioned rate exports
+
+Use `badgerloop report RUN_ID --rates rates.json --format json` to attach an operator-approved rate schedule to a run. Rates are decimal currency units per million tokens, with a schedule version, effective date and currency. Example rates are illustrative.
+
+```json
+{
+  "version": "example-v1",
+  "effective_date": "2026-01-01",
+  "currency": "USD",
+  "rates": [
+    {
+      "harness": "opencode",
+      "model_id": "provider/model",
+      "billing": "metered",
+      "input_rate": "3",
+      "cache_read_rate": "0.3",
+      "cache_write_rate": "4",
+      "output_rate": "15"
+    }
+  ]
+}
+```
+
+The recorded schedule is used for later offline report regeneration. Subscription billing, absent category rates and incomplete usage produce null cost estimates with a reason. Measured provider usage and local-check timings are reported separately from estimated costs.

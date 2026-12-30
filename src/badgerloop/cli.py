@@ -10,6 +10,7 @@ from uuid import UUID
 
 import yaml
 
+from badgerloop.accounting.benchmark import RateSchedule
 from badgerloop.config import _load_yaml, load_config, load_task
 from badgerloop.domain.models import RunState
 from badgerloop.report import render_report
@@ -55,6 +56,7 @@ def _parser():
         command.add_argument("--json", action="store_true")
         if name == "report":
             command.add_argument("--format", choices=("md", "json"), default="md")
+            command.add_argument("--rates", type=Path)
     return parser
 
 
@@ -106,7 +108,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             _, metrics = render_views(state, store.run_dir / "steps")
             _emit(json.loads(metrics), args.json)
         elif args.command == "report":
-            data = render_report(store)
+            rates = (
+                RateSchedule.model_validate_json(args.rates.read_bytes())
+                if args.rates
+                else None
+            )
+            data = render_report(store, rates=rates)
             if args.json or args.format == "json":
                 _emit(data)
             else:

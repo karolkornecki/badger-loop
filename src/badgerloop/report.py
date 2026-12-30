@@ -2,6 +2,7 @@
 
 import json
 
+from badgerloop.accounting.benchmark import RateSchedule, benchmark_report
 from badgerloop.domain.findings import is_open, open_blocker_ids
 from badgerloop.domain.models import StepRequest
 from badgerloop.storage.artifacts import artifact_exists, read_artifact
@@ -10,7 +11,7 @@ from badgerloop.storage.recovery import (
     read_pending_failure,
     usage_summary,
 )
-from badgerloop.storage.redaction import redact_data, redact_text
+from badgerloop.storage.redaction import redact_data, redact_text, require_public_input
 from badgerloop.storage.state import StateStore, _publish_file
 from badgerloop.validation.evidence import PytestReport
 
@@ -21,11 +22,66 @@ def _optional_json(root, path):
     return json.loads(read_artifact(root, path))
 
 
-def render_report(store: StateStore) -> dict:
+def _rate_schedule(root, rates):
+    path = root / "rates.json"
+    if path.exists() or path.is_symlink():
+        previous = RateSchedule.model_validate_json(read_artifact(root, path))
+        if rates is not None and rates != previous:
+            raise ValueError("the run already has a different recorded rate schedule")
+        return previous
+    if rates is not None:
+        data = rates.model_dump_json()
+        require_public_input(data, ())
+        _publish_file(path, (data + "\n").encode("utf-8"))
+    return rates
+
+
+def _local_check_rows(root, history, missing):
+    paths = [("BASELINE", None, root / "baseline/command.json")]
+    paths.extend(
+        ("BASELINE", None, path)
+        for path in sorted((root / "baseline").glob("check-*/command.json"))
+    )
+    for result in history:
+        paths.extend(
+            (result.phase, str(result.step_id), root / ref)
+            for ref in getattr(result.facts, "evidence_refs", [])
+            if ref.endswith("/command.json")
+        )
+    rows = []
+    seen = set()
+    for phase, step_id, path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            record = json.loads(read_artifact(root, path))
+            elapsed = record.get("elapsed_ms")
+            if type(elapsed) is not int or elapsed < 0:
+                elapsed = None
+        except (OSError, ValueError):
+            if path.exists() or path.is_symlink() or step_id is not None:
+                missing.append(path.relative_to(root).as_posix())
+            continue
+        rows.append(
+            {
+                "phase": phase,
+                "step_id": step_id,
+                "command": record.get("argv"),
+                "elapsed_ms": elapsed,
+                "status": record.get("status"),
+                "evidence_ref": path.relative_to(root).as_posix(),
+            }
+        )
+    return rows
+
+
+def render_report(store: StateStore, *, rates: RateSchedule | None = None) -> dict:
     """Render the current state without executing models or checks."""
     with store.locked():
         state = store.load()
         root = store.run_dir
+        rates = _rate_schedule(root, rates)
         task = _optional_json(root, root / "task.json")
         config = _optional_json(root, root / "config.json")
         handoff = _optional_json(root, root / "handoff.json")
@@ -50,7 +106,11 @@ def render_report(store: StateStore) -> dict:
             )
             model = config.get("models", {}).get(request.model_alias, {})
             data = result.model_dump(mode="json")
-            data.update(model=model.get("model_id"), round=request.round)
+            data.update(
+                model=model.get("model_id"),
+                harness=model.get("harness"),
+                round=request.round,
+            )
             refs = getattr(result.facts, "evidence_refs", [])
             for ref in refs:
                 if not artifact_exists(root, root / ref):
@@ -64,7 +124,11 @@ def render_report(store: StateStore) -> dict:
             )
             model = config.get("models", {}).get(request.model_alias, {})
             entry = failure.model_dump(mode="json")
-            entry.update(model=model.get("model_id"), round=request.round)
+            entry.update(
+                model=model.get("model_id"),
+                harness=model.get("harness"),
+                round=request.round,
+            )
             phases.append(entry)
         tests = {}
         for label, path in [
@@ -96,6 +160,9 @@ def render_report(store: StateStore) -> dict:
             key: finding.model_dump(mode="json") | {"open": is_open(finding)}
             for key, finding in state.findings.items()
         }
+        benchmark = benchmark_report(
+            phases, _local_check_rows(root, history, missing), rates
+        )
         data = state.model_dump(mode="json") | {
             "task": task,
             "workspace": handoff.get("workspace", runtime.get("workspace")),
@@ -108,6 +175,7 @@ def render_report(store: StateStore) -> dict:
             "open_blockers": sorted(open_blocker_ids(state.findings)),
             "tests": tests,
             "usage_summary": usage_summary(state, history, failure),
+            "benchmark": benchmark,
             "missing_evidence": missing,
             "limitations": [
                 "Human acceptance is pending.",
@@ -168,6 +236,19 @@ def render_report(store: StateStore) -> dict:
             )
         lines.extend(
             [
+                "",
+                "## Cost and performance",
+                f"Estimated total: {benchmark['estimated_total']['amount']} {benchmark['estimated_total']['currency'] or ''} ({benchmark['estimated_total']['reason'] or 'versioned rate estimate'})",
+                *[
+                    f"- {row['harness']} / {row['model']} / {row['phase']}: {row['sessions']} sessions, provider tokens {row['usage']['total_tokens']}, estimated cost {row['cost']['amount']} ({row['cost']['reason'] or 'estimate'}), median agent seconds {row['agent_timing']['median_seconds']}"
+                    for row in benchmark["rows"]
+                ],
+                "",
+                "### Local checks",
+                *[
+                    f"- {row['phase']}: {row['command']} — {row['elapsed_ms']} ms ({row['status']})"
+                    for row in benchmark["local_checks"]
+                ],
                 "",
                 "## Findings",
                 *[

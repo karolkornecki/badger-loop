@@ -1426,3 +1426,51 @@ def test_rl_29_01_agent_secrets_are_redacted_before_report_and_next_prompt(proje
     for path in store.run_dir.rglob("*"):
         if path.is_file():
             assert path.stat().st_mode & 0o077 == 0, path
+
+
+def test_rl_30_05_report_exports_provider_phase_rows_and_local_checks(project):
+    from datetime import date
+    from decimal import Decimal
+
+    from badgerloop.accounting.benchmark import ModelRate, RateSchedule
+    from badgerloop.report import render_report
+
+    store, _, _, run = project
+    state = run(full=True)
+    schedule = RateSchedule(
+        version="example-v1",
+        effective_date=date(2026, 1, 1),
+        currency="USD",
+        rates=[
+            ModelRate(harness="codex", model_id="test-sol", billing="subscription"),
+            ModelRate(
+                harness="opencode",
+                model_id="test/opus",
+                billing="metered",
+                input_rate=Decimal(3),
+                cache_read_rate=Decimal("0.3"),
+                cache_write_rate=Decimal(4),
+                output_rate=Decimal(15),
+            ),
+        ],
+    )
+    report = render_report(store, rates=schedule)
+    benchmark = report["benchmark"]
+    rows = {
+        (row["harness"], row["model"], row["phase"]): row for row in benchmark["rows"]
+    }
+    assert rows["codex", "test-sol", "RED"]["usage"]["input_total"] == 10
+    assert rows["codex", "test-sol", "RED"]["cost"]["amount"] is None
+    assert rows["opencode", "test/opus", "OPUS"]["cost"]["amount"] == "0.000021"
+    assert {row["phase"] for row in benchmark["local_checks"]} >= {
+        "BASELINE",
+        "RED",
+        "GREEN",
+        "REFACTOR",
+        "VALIDATE",
+    }
+    assert all(row["elapsed_ms"] >= 0 for row in benchmark["local_checks"])
+    assert benchmark["estimated_total"]["amount"] is None
+    assert benchmark["rate_schedule"]["version"] == "example-v1"
+    assert render_report(store) == report
+    assert store.load() == state
