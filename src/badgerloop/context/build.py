@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from badgerloop.config import Task
@@ -16,6 +16,7 @@ from badgerloop.domain.models import (
     export_role_schemas,
 )
 from badgerloop.prompts import COMMON, TEMPLATES
+from badgerloop.storage.redaction import redact_data, redact_text
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ def build_context(
     material: ContextMaterial,
     *,
     max_bytes: int,
+    secret_values: Sequence[str] = (),
 ) -> PromptBundle:
     """Render the selected phase with stable instructions before variable data."""
     template = TEMPLATES.get(request.phase)
@@ -78,8 +80,8 @@ def build_context(
         "Response JSON schema:\n"
         + json.dumps(schema, sort_keys=True, ensure_ascii=False)
     )
-    prefix = "\n\n".join(sections) + "\n\n"
-    data = _request_view(request, task, material)
+    prefix = redact_text("\n\n".join(sections) + "\n\n", secret_values)
+    data = redact_data(_request_view(request, task, material), secret_values)
     bundle = PromptBundle(
         request.phase,
         template.version,

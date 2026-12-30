@@ -116,6 +116,11 @@ else:
         Path('src/email_check.py').write_text('def is_valid_email(value):\\n    return False\\n')
     elif mode == 'refactor-skill-change':
         Path('.agents/skills/badgerloop-simplify/SKILL.md').write_text('changed')
+if mode == 'secret-output':
+    secret = 'dummy-sensitive-value'
+    print(secret, file=sys.stderr)
+    if 'reason' in response:
+        response['reason'] = f'Completed with {secret}'
 Path(args[args.index('--output-last-message') + 1]).write_text(json.dumps(response))
 for event in (
     {'type': 'thread.started', 'thread_id': str(uuid4())},
@@ -306,6 +311,9 @@ def project(tmp_path):
                 max_context_bytes=100_000,
                 executable=str(helper),
                 opus_executable=str(opus_helper),
+                secret_values=("dummy-sensitive-value",)
+                if mode == "secret-output"
+                else (),
                 skill_manifest=manifest,
             )
         if validate:
@@ -1397,3 +1405,24 @@ def test_rl_28_failed_green_cli_publishes_diagnostic_report(offline_cli):
     assert resume(store) == 3
     assert len(invocations) == 2 and store.load() == state
     assert run_git(source, "status", "--porcelain") == b""
+
+
+def test_rl_29_01_agent_secrets_are_redacted_before_report_and_next_prompt(project):
+    store, _, _, run = project
+    state = run("secret-output", full=True)
+    assert state.status == "READY_FOR_HUMAN_REVIEW"
+    for path in store.run_dir.rglob("*"):
+        if path.is_file():
+            assert b"dummy-sensitive-value" not in path.read_bytes(), path
+    red, green, refactor, astra, *_ = records(store, state)
+    for record in (red, green, refactor):
+        directory = store.run_dir / "steps" / str(record[0].step_id)
+        assert b"[REDACTED]" in (directory / "stderr.log").read_bytes()
+        assert "[REDACTED]" in record[1].response.reason
+    prompt = store.run_dir / "steps" / str(astra[0].step_id) / "prompt.txt"
+    assert b"[REDACTED]" in prompt.read_bytes()
+    assert b"[REDACTED]" in (store.run_dir / "report.json").read_bytes()
+    assert b"[REDACTED]" in (store.run_dir / "report.md").read_bytes()
+    for path in store.run_dir.rglob("*"):
+        if path.is_file():
+            assert path.stat().st_mode & 0o077 == 0, path

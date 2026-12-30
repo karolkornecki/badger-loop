@@ -9,6 +9,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from badgerloop.execution.process import RawRun
+from badgerloop.storage.artifacts import read_artifact
+from badgerloop.storage.redaction import redact_bytes, redact_text
+from badgerloop.storage.state import _publish_file
 from badgerloop.workspace.git import snapshot
 
 
@@ -114,9 +117,11 @@ def run_command(
     evidence_dir = evidence_dir.resolve()
     evidence_dir.mkdir(mode=0o700)
     result = _execute(argv, tree, evidence_dir, execute, redact_values)
-    (evidence_dir / "command.json").write_text(
-        json.dumps(_command_record(result), sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
+    _publish_file(
+        evidence_dir / "command.json",
+        (
+            json.dumps(_command_record(result), sort_keys=True, default=str) + "\n"
+        ).encode("utf-8"),
     )
     return result
 
@@ -144,8 +149,12 @@ def run_pytest(
         command, tree, evidence_dir, execute, redact_values=redact_values
     )
     try:
-        report = PytestReport.model_validate_json(report_path.read_bytes())
-    except (OSError, ValidationError):
+        sanitized = redact_bytes(
+            read_artifact(evidence_dir, report_path), redact_values
+        )
+        _publish_file(report_path, sanitized)
+        report = PytestReport.model_validate_json(sanitized)
+    except (OSError, ValueError, ValidationError):
         report = None
     return PytestEvidence(command_evidence, report)
 
@@ -215,8 +224,9 @@ def run_baseline(
         "checks": [_command_record(check) for check in check_results],
         "pytest_report": str(report_path) if report is not None else None,
     }
-    (evidence_dir / "baseline.json").write_text(
-        json.dumps(record, sort_keys=True, default=str) + "\n", encoding="utf-8"
+    _publish_file(
+        evidence_dir / "baseline.json",
+        (json.dumps(record, sort_keys=True, default=str) + "\n").encode("utf-8"),
     )
     return baseline
 
@@ -225,14 +235,9 @@ def _execute(argv, tree, directory, execute, redact_values) -> CommandEvidence:
     raw = execute(argv)
     stdout_path = directory / "stdout.log"
     stderr_path = directory / "stderr.log"
-    stdout_path.write_bytes(raw.stdout)
-    stderr_path.write_bytes(raw.stderr)
-    redacted = []
-    for argument in argv:
-        for secret in redact_values:
-            if secret:
-                argument = argument.replace(secret, "[REDACTED]")
-        redacted.append(argument)
+    _publish_file(stdout_path, redact_bytes(raw.stdout, redact_values))
+    _publish_file(stderr_path, redact_bytes(raw.stderr, redact_values))
+    redacted = [redact_text(argument, redact_values) for argument in argv]
     return CommandEvidence(
         redacted,
         tree,

@@ -162,3 +162,9 @@ When generating schemas, keep the full state schema out of the material sent to 
 | Terminal state | Read the result without performing new work. |
 
 To recover a run, the operator first verifies that the old process has stopped. If a complete, trustworthy result exists, the operator can retry consume alone. Otherwise, preserve the patch, archive the run, and start a new one from a verified baseline. Leave counters and approvals as recorded. The mechanism applies a result once. An external CLI invocation may already have occurred when a failure intervenes.
+
+### Artifact protection and retention
+
+Controller-published files use owner-only permissions. Provider credential values and recognizable credential forms are redacted from logs, agent responses, evidence and prompt context before they become reusable artifacts. Immutable task and configuration inputs containing sensitive material are rejected before publication. Keep the retained private copy and its Git metadata alongside the run record for patch reconstruction.
+
+The retention API in `badgerloop.storage.retention` provides `plan_cleanup(config)` for a read-only preview. Age is measured from the recorded state update time, or the state file's modification time for older records. RUNNING, RECOVERY_REQUIRED, NEEDS_HUMAN_ATTENTION, pending and locked runs remain protected regardless of age. Only verified UUID-named managed run directories and their registered private copies can become eligible. Symbolic links, unrecognized artifacts and inconsistent ownership are reported and exclude the affected run. `apply_cleanup(config, run_ids)` requires an explicit selection of eligible run IDs and rechecks eligibility under the run and supervisor locks. No automatic cleanup takes place.

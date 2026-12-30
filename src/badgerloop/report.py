@@ -4,13 +4,21 @@ import json
 
 from badgerloop.domain.findings import is_open, open_blocker_ids
 from badgerloop.domain.models import StepRequest
+from badgerloop.storage.artifacts import artifact_exists, read_artifact
 from badgerloop.storage.recovery import (
     read_history,
     read_pending_failure,
     usage_summary,
 )
+from badgerloop.storage.redaction import redact_data, redact_text
 from badgerloop.storage.state import StateStore, _publish_file
 from badgerloop.validation.evidence import PytestReport
+
+
+def _optional_json(root, path):
+    if not path.exists() and not path.is_symlink():
+        return {}
+    return json.loads(read_artifact(root, path))
 
 
 def render_report(store: StateStore) -> dict:
@@ -18,47 +26,42 @@ def render_report(store: StateStore) -> dict:
     with store.locked():
         state = store.load()
         root = store.run_dir
-        task = (
-            json.loads((root / "task.json").read_text())
-            if (root / "task.json").is_file()
-            else {}
-        )
-        config = (
-            json.loads((root / "config.json").read_text())
-            if (root / "config.json").is_file()
-            else {}
-        )
-        handoff_path = root / "handoff.json"
-        handoff = json.loads(handoff_path.read_text()) if handoff_path.is_file() else {}
-        runtime_path = root / "runtime.json"
-        runtime = json.loads(runtime_path.read_text()) if runtime_path.is_file() else {}
+        task = _optional_json(root, root / "task.json")
+        config = _optional_json(root, root / "config.json")
+        handoff = _optional_json(root, root / "handoff.json")
+        runtime = _optional_json(root, root / "runtime.json")
         patch = None
-        if (
-            handoff.get("tree") == state.tree
-            and (root / "last-verified.patch").is_file()
+        if handoff.get("tree") == state.tree and artifact_exists(
+            root, root / "last-verified.patch"
         ):
             patch = "last-verified.patch"
             if state.status == "READY_FOR_HUMAN_REVIEW":
                 patch = "final.patch"
-                _publish_file(root / patch, (root / "last-verified.patch").read_bytes())
+                _publish_file(
+                    root / patch, read_artifact(root, root / "last-verified.patch")
+                )
         phases = []
         missing = []
         history = read_history(state, root / "steps")
         for result in history:
             directory = root / "steps" / str(result.step_id)
-            request = StepRequest.from_json((directory / "request.json").read_text())
+            request = StepRequest.from_json(
+                read_artifact(root, directory / "request.json").decode("utf-8")
+            )
             model = config.get("models", {}).get(request.model_alias, {})
             data = result.model_dump(mode="json")
             data.update(model=model.get("model_id"), round=request.round)
             refs = getattr(result.facts, "evidence_refs", [])
             for ref in refs:
-                if not (root / ref).is_file():
+                if not artifact_exists(root, root / ref):
                     missing.append(ref)
             phases.append(data)
         failure = read_pending_failure(state, root / "steps")
         if failure is not None:
             directory = root / "steps" / str(failure.step_id)
-            request = StepRequest.from_json((directory / "request.json").read_text())
+            request = StepRequest.from_json(
+                read_artifact(root, directory / "request.json").decode("utf-8")
+            )
             model = config.get("models", {}).get(request.model_alias, {})
             entry = failure.model_dump(mode="json")
             entry.update(model=model.get("model_id"), round=request.round)
@@ -76,10 +79,10 @@ def render_report(store: StateStore) -> dict:
                 in ("GREEN", "REFACTOR", "ASTRA_FIX", "OPUS_FIX", "VALIDATE")
             ],
         ]:
-            if path.is_file():
+            if path.exists() or path.is_symlink():
                 try:
-                    report = PytestReport.model_validate_json(path.read_bytes())
-                except ValueError:
+                    report = PytestReport.model_validate_json(read_artifact(root, path))
+                except (OSError, ValueError):
                     missing.append(path.relative_to(root).as_posix())
                     continue
                 tests[label] = {
@@ -150,6 +153,11 @@ def render_report(store: StateStore) -> dict:
                 [
                     f"### {phase['phase']} — {outcome}",
                     f"- Model: {phase.get('model') or 'local controller'}; round: {phase.get('round')}",
+                    *[
+                        f"- {field.capitalize()}: {response[field]}"
+                        for field in ("reason", "evidence")
+                        if field in response
+                    ],
                     f"- Verified: {facts.get('ok')}; phase elapsed ms: {phase.get('elapsed_ms')}; agent elapsed ms: {usage.get('elapsed_ms')}",
                     f"- Input tokens: {usage.get('input_total')}; output tokens: {usage.get('output_total')}",
                     *[
@@ -178,9 +186,12 @@ def render_report(store: StateStore) -> dict:
                 *[f"- Missing evidence: {ref}" for ref in missing],
             ]
         )
+        data = redact_data(data)
         _publish_file(
             root / "report.json",
             (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         )
-        _publish_file(root / "report.md", ("\n".join(lines) + "\n").encode("utf-8"))
+        _publish_file(
+            root / "report.md", redact_text("\n".join(lines) + "\n").encode("utf-8")
+        )
         return data

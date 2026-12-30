@@ -14,6 +14,7 @@ from badgerloop.domain.models import (
     StepResult,
 )
 from badgerloop.domain.transitions import advance
+from badgerloop.storage.artifacts import read_artifact
 
 
 @dataclass(frozen=True)
@@ -67,11 +68,12 @@ def read_result(steps: Path, path: Path) -> StepResult:
 
 
 def _read_step_file(path: Path, label: str) -> bytes:
-    if any(part.is_symlink() for part in (path.parent.parent, path.parent, path)):
-        raise ValueError(f"{label} path must not use a symbolic link")
-    if not path.is_file():
-        raise ValueError(f"{label} path must identify a regular file")
-    return path.read_bytes()
+    try:
+        return read_artifact(path.parents[2], path)
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            f"{label} path must identify a regular file without symbolic links"
+        ) from error
 
 
 def consume_result(

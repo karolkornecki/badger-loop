@@ -1,6 +1,7 @@
 """Controller-supplied pytest plugin for phase-level evidence."""
 
 import json
+import os
 import platform
 from pathlib import Path
 
@@ -58,7 +59,10 @@ class _EvidencePlugin:
         )
 
     def pytest_sessionfinish(self, session, exitstatus):
-        with self.path.open("x", encoding="utf-8") as file:
+        descriptor = os.open(
+            self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
             json.dump(
                 {
                     "version": 1,
