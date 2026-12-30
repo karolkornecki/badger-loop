@@ -16,7 +16,8 @@ from badgerloop.accounting.usage import (
 from badgerloop.config import ModelTargets
 from badgerloop.context.build import PromptBundle
 from badgerloop.domain.models import (
-    ReviewResponse,
+    AgentPhase,
+    AgentResponse,
     ReviewSession,
     StepRequest,
     StepUsage,
@@ -34,10 +35,11 @@ from badgerloop.prompts import TEMPLATES
 
 SUPPORTED_VERSION = "1.19.6"
 REVIEWER = "badgerloop-reviewer"
+IMPLEMENTER = "badgerloop-implementer"
 
 
 class OpenCodeError(RuntimeError):
-    """The invocation cannot produce an accepted Opus review."""
+    """The invocation cannot produce an accepted agent response."""
 
     def __init__(self, message: str, *, raw: RawRun | None = None):
         super().__init__(message)
@@ -46,7 +48,7 @@ class OpenCodeError(RuntimeError):
 
 @dataclass(frozen=True)
 class OpenCodeResult:
-    response: ReviewResponse
+    response: AgentResponse
     usage: StepUsage
     session_id: str
     message_id: str
@@ -59,7 +61,7 @@ class OpenCodeResult:
 
 
 def normalize_opencode(
-    model_id: str, raw: RawRun, *, cli_version: str
+    model_id: str, raw: RawRun, *, cli_version: str, phase: AgentPhase = "OPUS"
 ) -> OpenCodeResult:
     """Accept only the final completed assistant message of one session."""
     try:
@@ -72,9 +74,9 @@ def normalize_opencode(
             raise OpenCodeError("OpenCode fell back to the default agent")
         session_id, message_id, text, usage, part_digests = _read_events(raw)
         try:
-            response = validate_agent_response("OPUS", text)
+            response = validate_agent_response(phase, text)
         except ValueError as error:
-            raise OpenCodeError("invalid OpenCode final review response") from error
+            raise OpenCodeError("invalid OpenCode final response") from error
     except OpenCodeError as error:
         error.raw = raw
         raise
@@ -281,17 +283,23 @@ def observed_usage(raw: RawRun, *, prior_parts=()) -> StepUsage:
 
 
 def _model_id(request: StepRequest, models: ModelTargets) -> str:
-    target = models.opus
+    review = request.phase in ("ASTRA", "OPUS")
+    alias = request.phase.lower() if review else "sol"
+    target = models.for_phase(request.phase)
     if (
-        request.phase != "OPUS"
-        or request.model_alias != "opus"
+        request.phase not in TEMPLATES
+        or request.model_alias != alias
         or target.harness != "opencode"
     ):
-        raise OpenCodeError("OpenCode requires the configured Opus review role")
-    if request.review_mode != "FULL" or request.allowed_files:
-        raise OpenCodeError("Opus requires a full, read-only review")
-    if target.agent != REVIEWER:
-        raise OpenCodeError(f"Opus requires the {REVIEWER} agent")
+        raise OpenCodeError("OpenCode requires the configured phase model")
+    if review and (
+        request.allowed_files
+        or (request.phase == "OPUS" and request.review_mode != "FULL")
+    ):
+        raise OpenCodeError("review must be read-only and final review must be full")
+    agent = REVIEWER if review else IMPLEMENTER
+    if target.agent != agent:
+        raise OpenCodeError(f"OpenCode requires the {agent} agent")
     provider, separator, model = target.model_id.partition("/")
     if not separator or not provider.strip() or not model.strip():
         raise OpenCodeError("OpenCode requires a provider/model ID")
@@ -305,7 +313,7 @@ def build_argv(
     *,
     executable: str = "opencode",
 ) -> tuple[str, ...]:
-    """Use a fresh noninteractive local run with explicit model and reviewer."""
+    """Use a fresh noninteractive local run with explicit model and role."""
     argv = (
         executable,
         "run",
@@ -313,38 +321,38 @@ def build_argv(
         "--model",
         _model_id(request, models),
         "--agent",
-        REVIEWER,
+        models.for_phase(request.phase).agent,
         "--format",
         "json",
         "--dir",
         str(workspace.resolve()),
         "--title",
-        "BadgerLoop Opus review",
+        f"BadgerLoop {request.phase}",
     )
     if request.resume_session:
         argv += ("--session", request.resume_session.session_id)
     return argv
 
 
-def _review_environment(
-    env: Mapping[str, str], staging: Path, model_id: str, *, resume=False
+def _agent_environment(
+    env: Mapping[str, str], staging: Path, model_id: str, *, agent: str, resume=False
 ) -> dict[str, str]:
     # The pinned v1 config applies the last matching permission rule. Start with
-    # deny-all and opt in only to read-only workspace discovery tools.
+    # deny-all, enable discovery, and permit editing only for implementation.
     permission = {
         "*": "deny",
         "read": "allow",
         "glob": "allow",
         "grep": "allow",
         "list": "allow",
-        "edit": "deny",
-        "bash": "deny",
+        "edit": "allow" if agent == IMPLEMENTER else "deny",
+        "bash": "allow" if agent == IMPLEMENTER else "deny",
         "task": "deny",
         "external_directory": "deny",
     }
     config = {
         "model": model_id,
-        "default_agent": REVIEWER,
+        "default_agent": agent,
         "enabled_providers": [model_id.partition("/")[0]],
         "autoupdate": False,
         "snapshot": False,
@@ -353,7 +361,7 @@ def _review_environment(
         "lsp": False,
         "permission": permission,
         "agent": {
-            REVIEWER: {"mode": "primary", "model": model_id, "permission": permission}
+            agent: {"mode": "primary", "model": model_id, "permission": permission}
         },
     }
     # Carry only explicitly supplied credentials and ordinary process environment;
@@ -407,21 +415,26 @@ def run_opencode(
     cancelled: Callable[[], bool] | None = None,
     persist_session: bool = False,
 ) -> OpenCodeResult:
-    """Execute through an approved boundary with a read-only working copy.
+    """Execute through an approved boundary with role-specific workspace access.
 
     The executor exposes the invocation staging directory and source files while
     excluding controller state. Provider credentials are explicitly supplied in env.
     """
     model_id = _model_id(request, models)
     _check_version(cli_version)
-    if prompt.phase != "OPUS" or prompt.template_version != TEMPLATES["OPUS"].version:
-        raise OpenCodeError("prompt does not match the Opus phase and version")
+    if (
+        prompt.phase != request.phase
+        or prompt.template_version != TEMPLATES[request.phase].version
+    ):
+        raise OpenCodeError("prompt does not match the requested phase and version")
     try:
         workspace, _, staging_root = separate_directories(
             workspace, state_dir, staging_root
         )
     except ValueError as error:
         raise OpenCodeError(f"OpenCode {error}") from error
+    if persist_session and request.phase != "OPUS":
+        raise OpenCodeError("session reuse requires final review")
     scope = session_scope(request, prompt, model_id, cli_version)
     previous = request.resume_session
     if previous and (not persist_session or not matching_session(previous, **scope)):
@@ -438,8 +451,12 @@ def run_opencode(
     else:
         context = TemporaryDirectory(prefix="opencode-", dir=staging_root)
     with context as directory:
-        approved_env = _review_environment(
-            env, Path(directory), model_id, resume=previous is not None
+        approved_env = _agent_environment(
+            env,
+            Path(directory),
+            model_id,
+            agent=models.for_phase(request.phase).agent,
+            resume=previous is not None,
         )
         raw = execute(
             build_argv(request, models, workspace, executable=executable),
@@ -451,7 +468,9 @@ def run_opencode(
             remaining_seconds=remaining_seconds,
             cancelled=cancelled,
         )
-        result = normalize_opencode(model_id, raw, cli_version=cli_version)
+        result = normalize_opencode(
+            model_id, raw, cli_version=cli_version, phase=request.phase
+        )
         if previous and result.session_id != previous.session_id:
             raise OpenCodeError("OpenCode resumed an unexpected session", raw=raw)
         prior_parts = set(previous.part_digests) if previous else set()

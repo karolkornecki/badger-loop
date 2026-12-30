@@ -102,7 +102,7 @@ def _probe(image, argv):
 
 
 def _review_session_supported(config, image):
-    if not config.review.reuse_sessions:
+    if not config.review.reuse_sessions or config.models.opus.harness != "opencode":
         return False
     try:
         help_text = _probe(image, ["opencode", "run", "--help"])
@@ -120,10 +120,17 @@ def doctor(config: Config, image: str, *, task: Task | None = None) -> dict:
     run_git(config.repo, "rev-parse", "--verify", "HEAD")
     instructions, skills = _resources(config.repo, config, task)
     image_id = _local_image(config, IsolationProfile(config.isolation_profile, image))
-    codex = _probe(image_id, ["codex", "--version"])
-    opus = _probe(image_id, ["opencode", "--version"])
-    if codex.removeprefix("codex-cli ") != CODEX_VERSION or opus != OPENCODE_VERSION:
-        raise PreflightError("approved image has unsupported agent CLI versions")
+    versions = {
+        harness: _probe(image_id, [harness, "--version"])
+        for harness in sorted(config.models.harnesses)
+    }
+    for harness, version in versions.items():
+        expected = CODEX_VERSION if harness == "codex" else OPENCODE_VERSION
+        reported = version.removeprefix("codex-cli ") if harness == "codex" else version
+        if reported != expected:
+            raise PreflightError(
+                f"approved image has unsupported {harness} CLI version"
+            )
     for executable in dict.fromkeys(
         [config.validation.suite[0], *(check[0] for check in config.validation.checks)]
     ):
@@ -132,7 +139,7 @@ def doctor(config: Config, image: str, *, task: Task | None = None) -> dict:
         "status": "OK",
         "model_access": "unverified",
         "image": image_id,
-        "cli_versions": {"codex": codex, "opencode": opus},
+        "cli_versions": versions,
         "instructions": [layer.path for layer in instructions.layers],
         "skills": [skill.name for skill in skills.skills],
     }
@@ -290,7 +297,12 @@ class DockerRuntime:
         stage = stage.resolve()
         if stage.parent != self.staging:
             raise PreflightError("agent invocation staging mismatch")
-        readonly = not codex or argv[argv.index("--sandbox") + 1] == "read-only"
+        readonly = (
+            argv[argv.index("--sandbox") + 1] == "read-only"
+            if codex
+            else self.store.load().phase
+            not in ("RED", "GREEN", "REFACTOR", "ASTRA_FIX", "OPUS_FIX")
+        )
         metadata = self.workspace.parent / "repository.git"
         return self._run(
             argv,
@@ -435,8 +447,8 @@ def _drive(runtime, task, baseline, metadata, *, resume=False):
             "HOME": "/tmp",
             **credentials,
         },
-        cli_version=versions["codex"],
-        opus_version=versions["opencode"],
+        cli_version=versions.get("codex"),
+        opus_version=versions.get("opencode"),
         max_context_bytes=runtime.config.budget.output_bytes_per_stream,
         skill_manifest=manifest,
         secret_values=tuple(credentials.values()),
@@ -572,8 +584,8 @@ def resume_run(store: StateStore) -> RunState:
             ):
                 raise PreflightError("approved image changed")
             versions = {
-                "codex": _probe(runtime.image, ["codex", "--version"]),
-                "opencode": _probe(runtime.image, ["opencode", "--version"]),
+                harness: _probe(runtime.image, [harness, "--version"])
+                for harness in sorted(config.models.harnesses)
             }
             if versions != metadata["cli_versions"]:
                 raise PreflightError("agent CLI versions changed")

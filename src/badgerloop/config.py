@@ -99,6 +99,13 @@ class ModelTargets(_ConfigModel):
     astra: ModelTarget
     opus: ModelTarget
 
+    @property
+    def harnesses(self) -> set[Harness]:
+        return {self.sol.harness, self.astra.harness, self.opus.harness}
+
+    def for_phase(self, phase: str) -> ModelTarget:
+        return getattr(self, phase.lower() if phase in ("ASTRA", "OPUS") else "sol")
+
 
 class ReviewConfig(_ConfigModel):
     astra_limit: ReviewLimit
@@ -197,19 +204,23 @@ class Config(_ConfigSettings):
     @field_validator("models")
     @classmethod
     def _check_model_roles(cls, models: ModelTargets) -> ModelTargets:
-        for alias in ("sol", "astra"):
+        for alias in ("sol", "astra", "opus"):
             target = getattr(models, alias)
-            if target.harness != "codex" or target.agent is not None:
+            if target.harness == "codex" and target.agent is not None:
                 raise ValueError(
-                    f"models.{alias} requires codex and does not support an agent parameter"
+                    f"models.{alias} does not support a Codex agent parameter"
                 )
-        if (
-            models.opus.harness != "opencode"
-            or models.opus.agent != "badgerloop-reviewer"
-        ):
-            raise ValueError(
-                "models.opus requires opencode and the badgerloop-reviewer agent"
-            )
+            if target.harness == "opencode":
+                agent = (
+                    "badgerloop-implementer"
+                    if alias == "sol"
+                    else "badgerloop-reviewer"
+                )
+                if target.agent != agent:
+                    raise ValueError(f"models.{alias} requires the {agent} agent")
+                provider, _, model = target.model_id.partition("/")
+                if not provider.strip() or not model.strip():
+                    raise ValueError(f"models.{alias} requires a provider/model ID")
         return models
 
     @field_validator("runs_dir", "workspace_dir")

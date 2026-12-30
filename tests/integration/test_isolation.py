@@ -278,3 +278,42 @@ def test_cli_runtime_isolates_validation_and_agent_staging(project, docker_image
         assert (stage / "schema.json").read_text() == "{}"
         assert runtime.stopped()
     assert workspace.path.exists()
+
+
+def test_opencode_runtime_mounts_workspace_according_to_phase(project, docker_image):
+    from badgerloop.runtime import DockerRuntime
+    from badgerloop.storage.state import StateStore
+
+    config, revision = project
+    store = StateStore.create(config.runs_dir)
+    root = config.workspace_dir / str(store.run_id)
+    with isolated_workspace(
+        config,
+        revision,
+        IsolationProfile(config.isolation_profile, docker_image),
+        retain=root,
+    ) as workspace:
+        staging = root / "staging"
+        stage = staging / "opencode"
+        home = stage / "home"
+        home.mkdir(parents=True)
+        runtime = DockerRuntime(store, config, workspace.path, staging, docker_image)
+        for phase in ("GREEN", "ASTRA", "OPUS"):
+            with store.locked() as writer:
+                writer.save(store.load().model_copy(update={"phase": phase}))
+            raw = runtime.execute_agent(
+                [
+                    "python3",
+                    "-c",
+                    'from pathlib import Path; Path("email.py").write_text("changed")',
+                ],
+                cwd=workspace.path,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home)},
+                timeout=10,
+                output_bytes_per_stream=10000,
+            )
+            assert raw.ok == (phase == "GREEN"), raw.stderr
+            if phase != "GREEN":
+                assert b"Read-only file system" in raw.stderr
+        assert (workspace.path / "email.py").read_text() == "changed"
+        assert (config.repo / "email.py").read_text() == "def before(): pass\n"

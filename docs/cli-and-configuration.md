@@ -86,7 +86,26 @@ retention_days: 14
 
 Read configuration from a source the operator trusts. Resolve global paths relative to the configuration directory. Keep the state store and working copies outside the source repository. Validate types without converting strings to numbers, require unique keys and reject unknown fields, and enforce positive limits, 1–3 rounds, 5–13 sessions, soft_tokens ≤ hard_tokens, and opus_reserve < hard_tokens. The operator approves isolation profiles and commands independently of the task text. Commands are argument arrays. The example assumes Ruff is installed. For a project without Ruff, use its required checks.
 
-The SOL_MODEL, ASTRA_MODEL, and OPUS_MODEL variables must contain actual IDs available to the account. OpenCode requires a provider and model ID. A missing variable or silent model substitution stops the invocation. Keep credentials out of YAML, prompts, state, and reports.
+The environment variables named by `id_env` must contain actual model IDs available to the account. OpenCode requires a `provider/model` ID. A missing variable or silent model substitution stops the invocation. Keep credentials out of YAML, prompts, state, and reports.
+
+Each role independently selects `codex` or `opencode` and its model ID. The role keys correspond to the existing workflow phases:
+
+| Key | Role | OpenCode agent |
+| --- | --- | --- |
+| `sol` | Implementer (RED, GREEN, REFACTOR and both FIX phases) | `badgerloop-implementer` |
+| `astra` | Iterative reviewer | `badgerloop-reviewer` |
+| `opus` | Final reviewer | `badgerloop-reviewer` |
+
+Codex entries omit `agent`. For example, the following configuration uses OpenCode for all three roles with independently selected models:
+
+```yaml
+models:
+  sol: {harness: opencode, id_env: IMPLEMENTER_MODEL, agent: badgerloop-implementer}
+  astra: {harness: opencode, id_env: REVIEWER_MODEL, agent: badgerloop-reviewer}
+  opus: {harness: opencode, id_env: FINAL_REVIEWER_MODEL, agent: badgerloop-reviewer}
+```
+
+All three entries can also use Codex, or any combination of the two harnesses. Reviewers have read-only workspace access and the implementer may edit the private working copy within the task scope. Experimental session reuse applies only to the OpenCode final reviewer. Existing configuration files continue to work unchanged.
 
 ### Example task.yaml
 
@@ -104,10 +123,10 @@ expected_red:
 
 This task targets the [end-to-end example project](testing.md#first-end-to-end-example). Match the failure signature to the stable output and version of the test runner. Paths are exact names relative to the project root. The first version accepts no globs. The lists are disjoint. Expanding the scope or changing the expected failure requires a newly approved task definition. The id field is a label, and the controller generates its own run_id.
 
-For the Linux container runtime, provide a locally installed, operator-approved image containing the pinned Codex and OpenCode CLIs, Git, the configured Python test runner, and required check executables. Select it with `--image IMAGE` or `BADGERLOOP_IMAGE`; otherwise the isolation profile name is used as the local image name. No image is pulled automatically. Provider credentials are passed only to agent containers through the supported provider environment variables. Additional approved provider variable names can be listed in `BADGERLOOP_PROVIDER_ENV` (comma separated). Validation containers run offline with no provider credentials.
+For the Linux container runtime, provide a locally installed, operator-approved image containing the pinned CLIs for the configured harnesses, Git, the configured Python test runner, and required check executables. Select it with `--image IMAGE` or `BADGERLOOP_IMAGE`; otherwise the isolation profile name is used as the local image name. No image is pulled automatically. Provider credentials are passed only to agent containers through the supported provider environment variables. Additional approved provider variable names can be listed in `BADGERLOOP_PROVIDER_ENV` (comma separated). Validation containers run offline with no provider credentials.
 
 Read commands locate run directories using `--runs-dir PATH`, `BADGERLOOP_RUNS_DIR`, or the configured runs directory. Completed runs remain available for offline report and metrics generation.
 
-The mandatory REFACTOR list must include `badgerloop-preserve-behavior`. The current optional rule is `production_changed`; selected skills are deduplicated in configuration order and recorded in the request, skill check and report. SOL and Astra use Codex without an agent override. Opus uses OpenCode with the `badgerloop-reviewer` agent. Unsupported model fields and selection rules are configuration errors before any session starts.
+The mandatory REFACTOR list must include `badgerloop-preserve-behavior`. The current optional rule is `production_changed`; selected skills are deduplicated in configuration order and recorded in the request, skill check and report. Unsupported model fields and selection rules are configuration errors before any session starts.
 
 Optional `validation.parallel` runs independent required checks in isolated read-only containers with separate output directories. `validation.cache_checks` reuses successful required-check evidence within a running controller on matching immutable inputs, and records cache hits explicitly. RED, baseline, pytest evidence and final validation always execute fresh. Enable these experimental options only for deterministic checks.
