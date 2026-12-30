@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 from dataclasses import dataclass, field
@@ -98,6 +99,16 @@ def _probe(image, argv):
     if result.returncode:
         raise PreflightError(f"unavailable program in approved image: {argv[0]}")
     return result.stdout.decode("utf-8").strip()
+
+
+def _review_session_supported(config, image):
+    if not config.review.reuse_sessions:
+        return False
+    try:
+        help_text = _probe(image, ["opencode", "run", "--help"])
+    except PreflightError:
+        return False
+    return bool(re.search(r"(?<![\w-])--session(?:\s|=|,|$)", help_text))
 
 
 def doctor(config: Config, image: str, *, task: Task | None = None) -> dict:
@@ -430,6 +441,9 @@ def _drive(runtime, task, baseline, metadata, *, resume=False):
         skill_manifest=manifest,
         secret_values=tuple(credentials.values()),
         previous_process_stopped=resume and runtime.stopped(),
+        review_session_supported=_review_session_supported(
+            runtime.config, runtime.image
+        ),
     )
 
 

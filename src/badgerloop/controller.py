@@ -52,6 +52,11 @@ from badgerloop.execution.opencode import (
 )
 from badgerloop.execution.opencode import observed_usage as observed_opencode_usage
 from badgerloop.execution.process import RawRun
+from badgerloop.execution.sessions import (
+    matching_session,
+    session_directory,
+    session_scope,
+)
 from badgerloop.report import render_report
 from badgerloop.storage.artifacts import artifact_exists, read_artifact
 from badgerloop.storage.receipts import read_result
@@ -135,6 +140,7 @@ def _run_workflow(
     opus_executable="opencode",
     secret_values=(),
     previous_process_stopped=False,
+    review_session_supported=False,
 ):
     state = store.load()
     versions = {"codex": cli_version, "opencode": opus_version}
@@ -195,6 +201,11 @@ def _run_workflow(
             **common,
             cli_version=opus_version if state.phase == "OPUS" else cli_version,
             executable=opus_executable if state.phase == "OPUS" else executable,
+            **(
+                {"review_session_supported": review_session_supported}
+                if state.phase == "OPUS"
+                else {}
+            ),
         )
         if state == current:
             raise RunConflictError("controller made no progress")
@@ -344,6 +355,7 @@ def run_opus(
     executable: str = "opencode",
     secret_values: Sequence[str] = (),
     skill_manifest: SkillManifest,
+    review_session_supported: bool = False,
 ) -> RunState:
     """Run the next reserved full Opus review."""
     return _run_development(
@@ -364,6 +376,7 @@ def run_opus(
         secret_values=secret_values,
         skill_manifest=skill_manifest,
         phases=("OPUS",),
+        review_session_supported=review_session_supported,
     )
 
 
@@ -664,6 +677,7 @@ def _run_development(
     secret_values: Sequence[str] = (),
     skill_manifest: SkillManifest | None,
     phases: tuple[str, ...],
+    review_session_supported: bool = False,
 ) -> RunState:
     """Run the requested phases using one durable workflow."""
     workspace, run_dir, staging_root = separate_directories(
@@ -897,6 +911,29 @@ def _run_development(
                         }
                     )
                 )
+            persist_session = (
+                opus and config.review.reuse_sessions and review_session_supported
+            )
+            if persist_session:
+                previous = next(
+                    (
+                        result.facts.session
+                        for result in reversed(read_history(state, run_dir / "steps"))
+                        if result.phase == "OPUS"
+                    ),
+                    None,
+                )
+                if previous and matching_session(
+                    previous,
+                    **session_scope(
+                        request, prompt, config.models.opus.model_id, cli_version
+                    ),
+                ):
+                    stage = session_directory(staging_root, previous.stage_id)
+                    if not stage.is_symlink() and stage.is_dir():
+                        request = request.model_copy(
+                            update={"resume_session": previous}
+                        )
             prepared = writer.prepare(request)
             if not prepared.may_start:
                 return writer.save(
@@ -932,12 +969,20 @@ def _run_development(
                     cli_version=cli_version,
                     executable=executable,
                     cancelled=lambda: (run_dir / "cancel.request").exists(),
+                    **({"persist_session": persist_session} if opus else {}),
                 )
             except (CodexError, OpenCodeError) as error:
                 usage = None
                 if error.raw is not None:
                     observe = observed_opencode_usage if opus else observed_codex_usage
-                    usage = observe(error.raw)
+                    usage = observe(
+                        error.raw,
+                        **(
+                            {"prior_parts": request.resume_session.part_digests}
+                            if opus and request.resume_session
+                            else {}
+                        ),
+                    )
                     final = (
                         error.final_output if isinstance(error, CodexError) else None
                     )
@@ -990,6 +1035,9 @@ def _run_development(
                         phase=request.phase,
                         secret_values=secret_values,
                     )
+                    session = agent.session if opus else None
+                    if session:
+                        require_public_input(session.model_dump_json(), secret_values)
                     result = StepResult(
                         **_header(request),
                         response=response,
@@ -1000,6 +1048,7 @@ def _run_development(
                             changed_files=[],
                             scope_ok=True,
                             review_mode=request.review_mode,
+                            session=session,
                         ),
                         usage=agent.usage,
                         elapsed_ms=_elapsed_ms(started),

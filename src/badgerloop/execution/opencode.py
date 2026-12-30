@@ -2,7 +2,9 @@
 
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,6 +17,7 @@ from badgerloop.config import ModelTargets
 from badgerloop.context.build import PromptBundle
 from badgerloop.domain.models import (
     ReviewResponse,
+    ReviewSession,
     StepRequest,
     StepUsage,
     _read_json,
@@ -22,6 +25,11 @@ from badgerloop.domain.models import (
 )
 from badgerloop.execution._layout import separate_directories
 from badgerloop.execution.process import RawRun
+from badgerloop.execution.sessions import (
+    matching_session,
+    session_directory,
+    session_scope,
+)
 from badgerloop.prompts import TEMPLATES
 
 SUPPORTED_VERSION = "1.19.6"
@@ -46,6 +54,8 @@ class OpenCodeResult:
     raw: RawRun
     final_text: str
     confirmed_model: str | None = None
+    session: ReviewSession | None = None
+    part_digests: tuple[str, ...] = ()
 
 
 def normalize_opencode(
@@ -60,7 +70,7 @@ def normalize_opencode(
             )
         if b"falling back to default agent" in raw.stderr.lower():
             raise OpenCodeError("OpenCode fell back to the default agent")
-        session_id, message_id, text, usage = _read_events(raw)
+        session_id, message_id, text, usage, part_digests = _read_events(raw)
         try:
             response = validate_agent_response("OPUS", text)
         except ValueError as error:
@@ -68,7 +78,16 @@ def normalize_opencode(
     except OpenCodeError as error:
         error.raw = raw
         raise
-    return OpenCodeResult(response, usage, session_id, message_id, model_id, raw, text)
+    return OpenCodeResult(
+        response,
+        usage,
+        session_id,
+        message_id,
+        model_id,
+        raw,
+        text,
+        part_digests=part_digests,
+    )
 
 
 def _check_version(cli_version: str) -> None:
@@ -76,7 +95,7 @@ def _check_version(cli_version: str) -> None:
         raise OpenCodeError(f"unsupported OpenCode CLI version: {cli_version}")
 
 
-def _read_events(raw: RawRun) -> tuple[str, str, str, StepUsage]:
+def _read_events(raw: RawRun) -> tuple[str, str, str, StepUsage, tuple[str, ...]]:
     try:
         lines = raw.stdout.decode("utf-8").split("\n")
     except UnicodeError as error:
@@ -187,7 +206,13 @@ def _read_events(raw: RawRun) -> tuple[str, str, str, StepUsage]:
     text = "".join(messages[final_message])
     if not text.strip():
         raise OpenCodeError("empty OpenCode final assistant message")
-    return session_id, final_message, text, _usage(usage_parts, raw.elapsed_ms)
+    return (
+        session_id,
+        final_message,
+        text,
+        _usage(usage_parts, raw.elapsed_ms),
+        tuple(sorted(sha256(part_id.encode()).hexdigest() for part_id in part_ids)),
+    )
 
 
 def _identifier(data: dict, key: str) -> str:
@@ -208,12 +233,13 @@ def _usage(parts: list, elapsed_ms: int) -> StepUsage:
         raise OpenCodeError(str(error)) from error
 
 
-def observed_usage(raw: RawRun) -> StepUsage:
+def observed_usage(raw: RawRun, *, prior_parts=()) -> StepUsage:
     """Recover recorded increments from a failed session's valid event prefix."""
     session_id = None
     active_message = None
     parts = []
     completed = False
+    replayed = False
     for line in raw.stdout.splitlines():
         try:
             event = _read_json(line.decode("utf-8"))
@@ -234,7 +260,11 @@ def observed_usage(raw: RawRun) -> StepUsage:
             elif kind == "step_finish" and part.get("type") == "step-finish":
                 if message_id != active_message:
                     break
-                parts.append((_identifier(part, "id"), part.get("tokens")))
+                part_id = _identifier(part, "id")
+                if sha256(part_id.encode()).hexdigest() in prior_parts:
+                    replayed = True
+                else:
+                    parts.append((part_id, part.get("tokens")))
                 completed = part.get("reason") == "stop"
                 active_message = None
         except (ValueError, OpenCodeError):
@@ -244,7 +274,9 @@ def observed_usage(raw: RawRun) -> StepUsage:
     except OpenCodeError:
         return _usage([], raw.elapsed_ms)
     return (
-        usage if completed and raw.ok else usage.model_copy(update={"complete": False})
+        usage
+        if completed and raw.ok and not replayed
+        else usage.model_copy(update={"complete": False})
     )
 
 
@@ -274,7 +306,7 @@ def build_argv(
     executable: str = "opencode",
 ) -> tuple[str, ...]:
     """Use a fresh noninteractive local run with explicit model and reviewer."""
-    return (
+    argv = (
         executable,
         "run",
         "--pure",
@@ -289,10 +321,13 @@ def build_argv(
         "--title",
         "BadgerLoop Opus review",
     )
+    if request.resume_session:
+        argv += ("--session", request.resume_session.session_id)
+    return argv
 
 
 def _review_environment(
-    env: Mapping[str, str], staging: Path, model_id: str
+    env: Mapping[str, str], staging: Path, model_id: str, *, resume=False
 ) -> dict[str, str]:
     # The pinned v1 config applies the last matching permission rule. Start with
     # deny-all and opt in only to read-only workspace discovery tools.
@@ -338,7 +373,11 @@ def _review_environment(
         ("TMPDIR", "tmp"),
     ):
         path = staging / name
-        path.mkdir(mode=0o700)
+        if resume:
+            if path.is_symlink() or not path.is_dir():
+                raise OpenCodeError("invalid retained session directory")
+        else:
+            path.mkdir(mode=0o700)
         result[key] = str(path)
     result.update(
         OPENCODE_CONFIG_CONTENT=json.dumps(config),
@@ -366,6 +405,7 @@ def run_opencode(
     executable: str = "opencode",
     remaining_seconds: float | None = None,
     cancelled: Callable[[], bool] | None = None,
+    persist_session: bool = False,
 ) -> OpenCodeResult:
     """Execute through an approved boundary with a read-only working copy.
 
@@ -382,8 +422,25 @@ def run_opencode(
         )
     except ValueError as error:
         raise OpenCodeError(f"OpenCode {error}") from error
-    with TemporaryDirectory(prefix="opencode-", dir=staging_root) as directory:
-        approved_env = _review_environment(env, Path(directory), model_id)
+    scope = session_scope(request, prompt, model_id, cli_version)
+    previous = request.resume_session
+    if previous and (not persist_session or not matching_session(previous, **scope)):
+        raise OpenCodeError("unrelated or unsupported review session")
+    stage_id = previous.stage_id if previous else request.step_id
+    if persist_session:
+        stage = session_directory(staging_root, stage_id)
+        if previous:
+            if stage.is_symlink() or not stage.is_dir():
+                raise OpenCodeError("invalid retained session directory")
+        else:
+            stage.mkdir(mode=0o700)
+        context = nullcontext(stage)
+    else:
+        context = TemporaryDirectory(prefix="opencode-", dir=staging_root)
+    with context as directory:
+        approved_env = _review_environment(
+            env, Path(directory), model_id, resume=previous is not None
+        )
         raw = execute(
             build_argv(request, models, workspace, executable=executable),
             cwd=workspace,
@@ -394,4 +451,22 @@ def run_opencode(
             remaining_seconds=remaining_seconds,
             cancelled=cancelled,
         )
-        return normalize_opencode(model_id, raw, cli_version=cli_version)
+        result = normalize_opencode(model_id, raw, cli_version=cli_version)
+        if previous and result.session_id != previous.session_id:
+            raise OpenCodeError("OpenCode resumed an unexpected session", raw=raw)
+        prior_parts = set(previous.part_digests) if previous else set()
+        if prior_parts.intersection(result.part_digests):
+            raise OpenCodeError(
+                "OpenCode replayed previously accounted events", raw=raw
+            )
+        if persist_session:
+            result = replace(
+                result,
+                session=ReviewSession(
+                    **scope,
+                    session_id=result.session_id,
+                    stage_id=stage_id,
+                    part_digests=sorted(prior_parts.union(result.part_digests)),
+                ),
+            )
+        return result
