@@ -1531,3 +1531,31 @@ def test_rl_31_05_oversized_review_stops_before_reservation(project):
     assert state.counts == before.counts and state.pending is None
     assert state.history == before.history
     assert (store.run_dir / "context-error.log").is_file()
+
+
+def test_rl_32_04_one_refactor_records_both_skills_and_fixes_have_none(project):
+    store, _, _, run = project
+    state = run("matrix-2-2", full=True)
+    assert state.status == "READY_FOR_HUMAN_REVIEW" and state.counts.sessions == 9
+    requests = [request for request, _ in records(store, state)]
+    [refactor] = [request for request in requests if request.phase == "REFACTOR"]
+    selected = ["badgerloop-preserve-behavior", "badgerloop-simplify"]
+    assert refactor.skills == selected
+    checks = json.loads(
+        (
+            store.run_dir / "steps" / str(refactor.step_id) / "skill-check.json"
+        ).read_text()
+    )
+    assert checks["selected_skills"] == selected
+    fixes = [
+        request for request in requests if request.phase in ("ASTRA_FIX", "OPUS_FIX")
+    ]
+    assert len(fixes) == 2 and all(not request.skills for request in fixes)
+    report = json.loads((store.run_dir / "report.json").read_text())
+    [audit] = [row for row in report["phases"] if row["phase"] == "REFACTOR"]
+    assert audit["skills"] == selected
+    assert all(
+        not row["skills"]
+        for row in report["phases"]
+        if row["phase"] in ("ASTRA_FIX", "OPUS_FIX")
+    )

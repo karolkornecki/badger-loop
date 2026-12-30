@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from badgerloop.config import RefactorConfig, _UniqueKeyLoader
+from badgerloop.config import PRESERVE_BEHAVIOR_SKILL, RefactorConfig, _UniqueKeyLoader
 from badgerloop.context._files import (
     ContextError,
     directory_exists,
@@ -54,11 +54,15 @@ def select_refactor_skills(
 ) -> tuple[str, ...]:
     """Select approved names in configuration order for one REFACTOR session."""
     names = list(config.mandatory_skills)
-    names.extend(
-        skill.name
-        for skill in config.optional_skills
-        if skill.when == "production_changed" and production_changed
-    )
+    if PRESERVE_BEHAVIOR_SKILL not in names:
+        raise ContextError(
+            f"missing mandatory REFACTOR skill: {PRESERVE_BEHAVIOR_SKILL}"
+        )
+    for skill in config.optional_skills:
+        if skill.when != "production_changed":
+            raise ContextError(f"unsupported REFACTOR selection rule: {skill.when}")
+        if production_changed:
+            names.append(skill.name)
     selected = tuple(dict.fromkeys(names))
     missing = set(selected) - {skill.name for skill in manifest.skills}
     if missing:

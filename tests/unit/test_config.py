@@ -148,3 +148,37 @@ def test_config_digest_uses_normalized_settings_and_explicit_model_ids(tmp_path)
     assert same.digest == config.digest
     assert changed.digest != config.digest
     assert "unused-credential" not in same.model_dump_json()
+
+
+@pytest.mark.parametrize("mandatory", [[], ["badgerloop-simplify"]])
+def test_rl_32_minimum_preserve_behavior_skill_is_required(tmp_path, mandatory):
+    data = yaml.safe_load(CONFIG_FIXTURE.read_text())
+    data["refactor"]["mandatory_skills"] = mandatory
+    path = tmp_path / "badgerloop.yaml"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValidationError, match="badgerloop-preserve-behavior"):
+        load_config(path, MODEL_ENV)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "message"),
+    [
+        ("optional", "when", "unsupported_rule", "production_changed"),
+        ("sol", "temperature", 0.2, "temperature"),
+        ("astra", "agent", "ignored-agent", "astra"),
+        ("opus", "agent", "wrong-reviewer", "badgerloop-reviewer"),
+        ("sol", "harness", "opencode", "sol"),
+    ],
+)
+def test_rl_32_03_unsupported_rules_and_model_parameters_fail_preflight(
+    tmp_path, section, field, value, message
+):
+    data = yaml.safe_load(CONFIG_FIXTURE.read_text())
+    if section == "optional":
+        data["refactor"]["optional_skills"][0][field] = value
+    else:
+        data["models"][section][field] = value
+    path = tmp_path / "badgerloop.yaml"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises((ValidationError, ValueError), match=message):
+        load_config(path, MODEL_ENV | {"SOL_MODEL": "provider/sol"})
