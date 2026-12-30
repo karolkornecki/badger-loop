@@ -267,6 +267,17 @@ class _StepHeader(_ProtocolModel):
     tree_before: GitObjectId
 
 
+class ReviewSession(_ProtocolModel):
+    run_id: Annotated[UUID, Field(strict=False)]
+    phase: ReviewPhase
+    model_id: Description
+    instructions: Description
+    cli_version: Description
+    session_id: Description
+    stage_id: Annotated[UUID, Field(strict=False)]
+    part_digests: list[Digest] = Field(default_factory=list)
+
+
 class StepRequest(_StepHeader):
     role: Description
     model_alias: Description | None
@@ -281,6 +292,7 @@ class StepRequest(_StepHeader):
     skills: list[Description] = Field(default_factory=list)
     green_tree: GitObjectId | None = None
     hard_tokens: PositiveInt | None = None
+    resume_session: ReviewSession | None = None
 
     @model_validator(mode="after")
     def _check_phase_fields(self) -> Self:
@@ -295,6 +307,13 @@ class StepRequest(_StepHeader):
             or self.review_base_tree is not None
         ):
             raise ValueError("round and review_mode must be null outside review")
+        if self.resume_session is not None and (
+            self.phase != self.resume_session.phase
+            or self.run_id != self.resume_session.run_id
+            or self.round is None
+            or self.round < 2
+        ):
+            raise ValueError("review session does not match request")
         if self.phase == "REFACTOR" and self.green_tree is None:
             raise ValueError("green_tree is required for REFACTOR")
         return self
@@ -332,6 +351,7 @@ class RefactorFacts(CheckFacts):
 
 class ReviewFacts(Facts):
     review_mode: ReviewMode
+    session: ReviewSession | None = None
 
 
 class ValidationResponse(_ProtocolModel):
@@ -390,6 +410,11 @@ class StepResult(_StepHeader):
                 raise ValueError("tree_after must match tree_before for review")
             if self.facts.changed_files:
                 raise ValueError("changed_files must be empty for review")
+            session = self.facts.session
+            if session and (
+                session.run_id != self.run_id or session.phase != self.phase
+            ):
+                raise ValueError("review session does not match result")
         return self
 
 

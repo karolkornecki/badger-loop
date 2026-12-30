@@ -124,3 +124,18 @@ def test_rl_17_04_unrelated_session_unknown_version_or_ambiguity_is_rejected(var
         items.insert(2, items[1])
     with pytest.raises(opencode.OpenCodeError):
         normalize(stream(items), version=version)
+
+
+def test_rl_34_03_replayed_steps_are_excluded_from_failed_session_usage():
+    from hashlib import sha256
+
+    raw = RawRun(0, FIXTURE.read_bytes(), b"", 250, "exited")
+    previous = [
+        sha256(event["part"]["id"].encode()).hexdigest()
+        for event in events()
+        if event["type"] == "step_finish"
+    ]
+    usage = opencode.observed_usage(raw, prior_parts=previous)
+    assert not usage.complete
+    assert usage.input_total is None
+    assert usage.output_total is None

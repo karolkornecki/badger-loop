@@ -112,6 +112,7 @@ def render_report(store: StateStore, *, rates: RateSchedule | None = None) -> di
                 harness=model.get("harness"),
                 round=request.round,
                 skills=request.skills,
+                session_mode="resumed" if request.resume_session else "fresh",
             )
             refs = getattr(result.facts, "evidence_refs", [])
             for ref in refs:

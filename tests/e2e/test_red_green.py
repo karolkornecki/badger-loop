@@ -177,13 +177,20 @@ if mode.startswith('matrix-'):
     if reject and not blockers:
         response['new'].append({'severity': 'MAJOR', 'path': 'src/email_check.py', 'line': 1,
             'problem': 'Opus improvement required', 'evidence': f'Round {round_number}', 'suggestion': 'Clarify the behavior'})
-session = str(uuid4())
+home = Path(os.environ['HOME'])
+session_file = home / 'test-session'
+if '--session' in sys.argv:
+    session = sys.argv[sys.argv.index('--session') + 1]
+    assert session_file.read_text() == session
+else:
+    session = str(uuid4())
+    session_file.write_text(session)
 for kind, part in (
     ('step_start', {'id': 'start', 'type': 'step-start'}),
     ('text', {'id': 'text', 'type': 'text', 'text': json.dumps(response), 'time': {'start': 1, 'end': 2}}),
     ('step_finish', {'id': 'finish', 'type': 'step-finish', 'reason': 'stop', 'tokens': {'input': 2, 'output': 1, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}}}),
 ):
-    print(json.dumps({'type': kind, 'timestamp': 1, 'sessionID': session, 'part': part | {'sessionID': session, 'messageID': 'msg_final'}}), flush=True)
+    print(json.dumps({'type': kind, 'timestamp': 1, 'sessionID': session, 'part': part | {'id': str(uuid4()), 'sessionID': session, 'messageID': 'msg_final'}}), flush=True)
 if mode == 'opus-usage-error':
     sys.exit(7)
 """
@@ -300,14 +307,23 @@ def project(tmp_path, request):
         validate=False,
         full=False,
         max_context_bytes=100_000,
+        reuse_sessions=False,
+        review_session_supported=False,
     ):
         if full:
+            active_config = config.model_copy(
+                update={
+                    "review": config.review.model_copy(
+                        update={"reuse_sessions": reuse_sessions}
+                    )
+                }
+            )
             return controller.run_workflow(
                 store,
                 workspace,
                 revision,
                 baseline,
-                config,
+                active_config,
                 task,
                 instructions,
                 staging_root=staging,
@@ -323,6 +339,7 @@ def project(tmp_path, request):
                 if mode == "secret-output"
                 else (),
                 skill_manifest=manifest,
+                review_session_supported=review_session_supported,
             )
         if validate:
 
@@ -1559,3 +1576,37 @@ def test_rl_32_04_one_refactor_records_both_skills_and_fixes_have_none(project):
         for row in report["phases"]
         if row["phase"] in ("ASTRA_FIX", "OPUS_FIX")
     )
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_rl_34_02_03_04_review_resumption_is_explicit_and_counts_rounds(
+    project, supported
+):
+    store, _, _, run = project
+    state = run(
+        mode="matrix-1-2",
+        full=True,
+        reuse_sessions=True,
+        review_session_supported=supported,
+    )
+    assert state.status == "READY_FOR_HUMAN_REVIEW"
+    assert state.counts.OPUS == 2
+    assert state.counts.sessions == 7
+    reviews = [
+        (req, result) for req, result in records(store, state) if req.phase == "OPUS"
+    ]
+    first, second = reviews
+    assert first[0].resume_session is None
+    assert second[0].round == 2
+    assert [result.usage.input_total for _, result in reviews] == [2, 2]
+    assert [result.usage.output_total for _, result in reviews] == [1, 1]
+    if supported:
+        assert first[1].facts.session is not None
+        assert second[0].resume_session == first[1].facts.session
+        assert second[1].facts.session.session_id == first[1].facts.session.session_id
+        assert second[1].facts.session.stage_id == first[1].facts.session.stage_id
+        assert len(second[1].facts.session.part_digests) == 6
+    else:
+        assert second[0].resume_session is None
+        assert first[1].facts.session is None
+        assert second[1].facts.session is None
