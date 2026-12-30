@@ -10,6 +10,7 @@ from pydantic import TypeAdapter
 
 from badgerloop.config import Task, TaskPath
 from badgerloop.domain.models import StepPhase
+from badgerloop.storage.redaction import redact_bytes
 from badgerloop.workspace._git import run_git
 from badgerloop.workspace.git import _has_ignored_files, _tree_changes, create_patch
 
@@ -134,9 +135,7 @@ def verify_changes(
 
 
 def _reject_secrets(data: bytes, secret_values: Sequence[str]) -> None:
-    if _SECRET_PATTERN.search(data) or any(
-        value and value.encode() in data for value in secret_values
-    ):
+    if _SECRET_PATTERN.search(data) or redact_bytes(data, secret_values) != data:
         raise ScopeError("possible secret in workspace changes")
 
 

@@ -19,6 +19,8 @@ from badgerloop.execution.codex import SUPPORTED_VERSION as CODEX_VERSION
 from badgerloop.execution.opencode import SUPPORTED_VERSION as OPENCODE_VERSION
 from badgerloop.execution.process import ProcessRunner, RawRun
 from badgerloop.report import render_report
+from badgerloop.storage.artifacts import read_artifact
+from badgerloop.storage.redaction import redact_bytes, redact_text, require_public_input
 from badgerloop.storage.state import BusyError, StateStore, _publish_file
 from badgerloop.validation.evidence import (
     Baseline,
@@ -95,6 +97,10 @@ def _probe(image, argv):
 
 def doctor(config: Config, image: str, *, task: Task | None = None) -> dict:
     """Check the approved configuration without starting a model or project test."""
+    secrets = tuple(_credentials().values())
+    require_public_input(config.model_dump_json(), secrets)
+    if task is not None:
+        require_public_input(task.model_dump_json(), secrets)
     run_git(config.repo, "rev-parse", "--verify", "HEAD")
     instructions, skills = _resources(config.repo, config, task)
     image_id = _local_image(config, IsolationProfile(config.isolation_profile, image))
@@ -319,7 +325,12 @@ class DockerRuntime:
                     or info.st_size > self.config.budget.output_bytes_per_stream
                 ):
                     raise PreflightError("unsafe validation report")
-                _publish_file(report, generated.read_bytes())
+                _publish_file(
+                    report,
+                    redact_bytes(
+                        generated.read_bytes(), tuple(_credentials().values())
+                    ),
+                )
             return raw
 
 
@@ -371,8 +382,11 @@ def _drive(runtime, task, baseline, metadata, *, resume=False):
 
 
 def _save_inputs(store, config, task):
+    secrets = tuple(_credentials().values())
     for name, value in (("config.json", config), ("task.json", task)):
-        _publish_file(store.run_dir / name, (value.model_dump_json() + "\n").encode())
+        data = value.model_dump_json() + "\n"
+        require_public_input(data, secrets)
+        _publish_file(store.run_dir / name, data.encode())
 
 
 def _fail(store, error, *, resume=False):
@@ -385,7 +399,10 @@ def _fail(store, error, *, resume=False):
                 or (store.run_dir / "cancel.request").exists()
             )
             status = "RECOVERY_REQUIRED" if uncertain else "FAILED"
-            _publish_file(store.run_dir / "runtime-error.log", str(error).encode())
+            _publish_file(
+                store.run_dir / "runtime-error.log",
+                redact_text(str(error), tuple(_credentials().values())).encode(),
+            )
             state = writer.save(
                 state.model_copy(
                     update={"status": status, "stop_reason": "RUNTIME_ERROR"}
@@ -399,8 +416,8 @@ def start_run(
     store: StateStore, config: Config, task: Task, revision: str, image: str
 ) -> RunState:
     with supervisor_lock(store):
-        _save_inputs(store, config, task)
         try:
+            _save_inputs(store, config, task)
             plan = doctor(config, image, task=task)
             root = config.workspace_dir.resolve() / str(store.run_id)
             with isolated_workspace(
@@ -427,6 +444,7 @@ def start_run(
                     store.run_dir / "baseline",
                     runtime.execute_validation,
                     checks=config.validation.checks,
+                    redact_values=tuple(_credentials().values()),
                 )
                 return _drive(runtime, task, baseline, metadata)
         except BusyError:
@@ -437,7 +455,7 @@ def start_run(
 
 def _load_baseline(store):
     path = store.run_dir / "baseline/baseline.json"
-    data = json.loads(path.read_text())
+    data = json.loads(read_artifact(store.run_dir, path))
 
     def command(record):
         return CommandEvidence(
@@ -450,7 +468,7 @@ def _load_baseline(store):
 
     report_path = path.parent / "pytest.json"
     report = (
-        PytestReport.model_validate_json(report_path.read_bytes())
+        PytestReport.model_validate_json(read_artifact(store.run_dir, report_path))
         if report_path.is_file()
         else None
     )
@@ -470,12 +488,14 @@ def resume_run(store: StateStore) -> RunState:
             return state
         try:
             config = Config.model_validate(
-                json.loads((store.run_dir / "config.json").read_bytes())
+                json.loads(read_artifact(store.run_dir, store.run_dir / "config.json"))
             )
             task = Task.model_validate(
-                json.loads((store.run_dir / "task.json").read_bytes())
+                json.loads(read_artifact(store.run_dir, store.run_dir / "task.json"))
             )
-            metadata = json.loads((store.run_dir / "runtime.json").read_text())
+            metadata = json.loads(
+                read_artifact(store.run_dir, store.run_dir / "runtime.json")
+            )
             runtime = _runtime(store, config, metadata)
             if (
                 _local_image(

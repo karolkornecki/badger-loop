@@ -10,6 +10,7 @@ from typing import Literal
 from badgerloop.config import Task
 from badgerloop.domain.models import FixPhase
 from badgerloop.execution.process import RawRun
+from badgerloop.storage.state import _publish_file
 from badgerloop.validation.evidence import (
     Baseline,
     PytestEvidence,
@@ -70,8 +71,9 @@ def verify_red(
             removed,
             tuple(refs),
         )
-        (evidence_dir / "red.json").write_text(
-            json.dumps(asdict(result), sort_keys=True) + "\n", encoding="utf-8"
+        _publish_file(
+            evidence_dir / "red.json",
+            (json.dumps(asdict(result), sort_keys=True) + "\n").encode("utf-8"),
         )
         return result
 
@@ -496,8 +498,9 @@ def _verify_regression(
             suite_passed,
             checks_passed,
         )
-        (evidence_dir / f"{phase.lower()}.json").write_text(
-            json.dumps(asdict(result), sort_keys=True) + "\n", encoding="utf-8"
+        _publish_file(
+            evidence_dir / f"{phase.lower()}.json",
+            (json.dumps(asdict(result), sort_keys=True) + "\n").encode("utf-8"),
         )
         return result
 

@@ -14,6 +14,7 @@ from badgerloop.config import _load_yaml, load_config, load_task
 from badgerloop.domain.models import RunState
 from badgerloop.report import render_report
 from badgerloop.storage.recovery import render_views
+from badgerloop.storage.redaction import redact_text
 from badgerloop.storage.state import (
     BusyError,
     RecoveryRequiredError,
@@ -127,8 +128,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _error(args, status, error):
-    print(str(error), file=sys.stderr)
-    _emit({"status": status, "error": str(error)}, args.json)
+    from badgerloop.runtime import _credentials
+
+    message = redact_text(str(error), tuple(_credentials().values()))
+    print(message, file=sys.stderr)
+    _emit({"status": status, "error": message}, args.json)
     return EXIT_CODES[status]
 
 

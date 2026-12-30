@@ -52,11 +52,18 @@ from badgerloop.execution.opencode import (
 from badgerloop.execution.opencode import observed_usage as observed_opencode_usage
 from badgerloop.execution.process import RawRun
 from badgerloop.report import render_report
+from badgerloop.storage.artifacts import artifact_exists, read_artifact
 from badgerloop.storage.receipts import read_result
 from badgerloop.storage.recovery import (
     RunConflictError,
     read_history,
     recovery_required,
+)
+from badgerloop.storage.redaction import (
+    redact_bytes,
+    redact_data,
+    redact_text,
+    require_public_input,
 )
 from badgerloop.storage.state import BusyError, StateStore, _publish_file
 from badgerloop.validation.checks import (
@@ -472,7 +479,7 @@ def _finalize(
         if (
             not baseline.command.ok
             or baseline.command.tree != baseline.tree
-            or PytestReport.model_validate_json(baseline_path.read_bytes())
+            or PytestReport.model_validate_json(read_artifact(run_dir, baseline_path))
             != baseline.report
         ):
             raise RunConflictError("baseline evidence changed")
@@ -519,7 +526,10 @@ def _finalize(
         ):
             raise RunConflictError("frozen test differs from accepted RED")
     except (OSError, ValueError) as error:
-        _publish_file(run_dir / "final-evidence-error.log", str(error).encode("utf-8"))
+        _publish_file(
+            run_dir / "final-evidence-error.log",
+            redact_text(str(error), secrets).encode("utf-8"),
+        )
         return writer.save(
             state.model_copy(
                 update={"status": "FAILED", "stop_reason": "FINAL_EVIDENCE_INVALID"}
@@ -625,9 +635,7 @@ def _final_evidence(store, state, task):
             raise RunConflictError("invalid accepted check evidence")
         for ref in facts.evidence_refs:
             path = store.run_dir / ref
-            if not path.is_file() or not path.resolve().is_relative_to(
-                store.run_dir.resolve()
-            ):
+            if not artifact_exists(store.run_dir, path):
                 raise RunConflictError(f"missing evidence: {ref}")
             refs.append(ref)
     red = next(result for result in development if result.phase == "RED")
@@ -687,7 +695,10 @@ def _run_development(
                     config.refactor, skill_manifest, production_changed=True
                 )
             except ContextError as error:
-                _write_once(run_dir / "skill-error.log", str(error).encode("utf-8"))
+                _write_once(
+                    run_dir / "skill-error.log",
+                    redact_text(str(error), secret_values).encode("utf-8"),
+                )
                 return writer.save(
                     state.model_copy(
                         update={
@@ -720,6 +731,10 @@ def _run_development(
             or baseline.report is None
         ):
             return writer.save(recovery_required(state, "CURRENT_TREE_MISMATCH"))
+        for document in (config, task):
+            require_public_input(document.model_dump_json(), secret_values)
+        if skill_manifest is not None:
+            require_public_input(skill_manifest.to_json(), secret_values)
         state = _bind_inputs(
             writer,
             state,
@@ -736,7 +751,7 @@ def _run_development(
         if (
             not baseline.command.ok
             or baseline.command.tree != baseline.tree
-            or PytestReport.model_validate_json(baseline_path.read_bytes())
+            or PytestReport.model_validate_json(read_artifact(run_dir, baseline_path))
             != baseline.report
         ):
             raise RunConflictError(
@@ -838,7 +853,12 @@ def _run_development(
                 ),
             )
             prompt = build_context(
-                request, task, instructions, material, max_bytes=max_context_bytes
+                request,
+                task,
+                instructions,
+                material,
+                max_bytes=max_context_bytes,
+                secret_values=secret_values,
             )
             decision = forecast(state, config.budget, elapsed_ms=_elapsed_ms(started))
             if not decision.allowed:
@@ -902,7 +922,10 @@ def _run_development(
                         error.final_output if isinstance(error, CodexError) else None
                     )
                     _write_raw(directory, error.raw, final, secret_values)
-                _write_once(directory / "failure.log", str(error).encode("utf-8"))
+                _write_once(
+                    directory / "failure.log",
+                    redact_text(str(error), secret_values).encode("utf-8"),
+                )
                 failure = StepFailure(
                     **_header(request),
                     usage=usage,
@@ -933,6 +956,9 @@ def _run_development(
                 return state
             final = agent.final_text.encode("utf-8") if opus else agent.final_output
             _write_raw(directory, agent.raw, final, secret_values)
+            response = type(agent.response).model_validate(
+                redact_data(agent.response.model_dump(mode="json"), secret_values)
+            )
             if review:
                 tree = snapshot(workspace, revision)
                 try:
@@ -946,7 +972,7 @@ def _run_development(
                     )
                     result = StepResult(
                         **_header(request),
-                        response=agent.response,
+                        response=response,
                         facts=ReviewFacts(
                             ok=True,
                             exit_code=agent.raw.exit_code,
@@ -968,6 +994,7 @@ def _run_development(
                         str(error),
                         tree,
                         code="REVIEW_FAILED",
+                        secrets=secret_values,
                         usage=agent.usage,
                         elapsed_ms=_elapsed_ms(started),
                     )
@@ -983,7 +1010,7 @@ def _run_development(
                 try:
                     apply_fix(
                         state.findings,
-                        agent.response,
+                        response,
                         tree_before=request.tree_before,
                         tree_after=tree,
                     )
@@ -996,6 +1023,7 @@ def _run_development(
                         str(error),
                         tree,
                         code="FIX_CONTRACT",
+                        secrets=secret_values,
                         usage=agent.usage,
                         elapsed_ms=_elapsed_ms(started),
                     )
@@ -1003,7 +1031,7 @@ def _run_development(
             skill_error = (
                 _skill_error(skill_manifest) if request.phase == "REFACTOR" else None
             )
-            if agent.response.verdict != "BLOCKED" and skill_error is None:
+            if response.verdict != "BLOCKED" and skill_error is None:
                 if request.phase == "RED":
                     gate = verify_red(
                         workspace,
@@ -1054,7 +1082,7 @@ def _run_development(
                         config.validation.suite,
                         directory / "checks",
                         execute_validation,
-                        verdict=agent.response.verdict,
+                        verdict=response.verdict,
                         checks=config.validation.checks,
                         secret_values=secret_values,
                     )
@@ -1067,7 +1095,9 @@ def _run_development(
                             {
                                 "ok": skill_error is None,
                                 "selected_skills": list(skills),
-                                "error": skill_error,
+                                "error": redact_text(skill_error, secret_values)
+                                if skill_error
+                                else None,
                             },
                             sort_keys=True,
                         )
@@ -1102,7 +1132,7 @@ def _run_development(
                 facts = facts.model_copy(update={"evidence_refs": refs})
             result = StepResult(
                 **_header(request),
-                response=agent.response,
+                response=response,
                 facts=facts,
                 usage=agent.usage,
                 elapsed_ms=_elapsed_ms(started),
@@ -1132,11 +1162,7 @@ def _review_context(repo, run_dir, state, task, secrets, *, compact=False):
             "review requires accepted RED, GREEN and REFACTOR evidence"
         )
     refs = [ref for result in development for ref in result.facts.evidence_refs]
-    if not refs or any(
-        not (run_dir / ref).is_file()
-        or not (run_dir / ref).resolve().is_relative_to(run_dir)
-        for ref in refs
-    ):
+    if not refs or any(not artifact_exists(run_dir, run_dir / ref) for ref in refs):
         raise RunConflictError("accepted development evidence is missing")
     red = next(result for result in development if result.phase == "RED")
     red_report = run_dir / "steps" / str(red.step_id) / "checks/new-test/pytest.json"
@@ -1149,7 +1175,7 @@ def _review_context(repo, run_dir, state, task, secrets, *, compact=False):
         "development": [
             result.model_dump(mode="json", include=fields) for result in development
         ],
-        "red_report": json.loads(red_report.read_text()),
+        "red_report": json.loads(read_artifact(run_dir, red_report)),
     }
     if state.phase == "OPUS":
         evidence["prior_reviews"] = [
@@ -1235,9 +1261,9 @@ def _record_fix_progress(run_dir, state, result, directory):
 
 
 def _contract_failure(
-    writer, store, request, directory, reason, tree, *, code, usage, elapsed_ms
+    writer, store, request, directory, reason, tree, *, code, usage, elapsed_ms, secrets
 ):
-    _write_once(directory / "failure.log", reason.encode("utf-8"))
+    _write_once(directory / "failure.log", redact_text(reason, secrets).encode("utf-8"))
     failure = StepFailure(
         **_header(request),
         usage=usage,
@@ -1290,16 +1316,16 @@ def _bind_inputs(
     for name, value in (("task.json", task), ("config.json", config)):
         path = run_dir / name
         data = (value.model_dump_json() + "\n").encode("utf-8")
-        if path.exists():
-            if path.read_bytes() != data:
+        if path.exists() or path.is_symlink():
+            if read_artifact(run_dir, path) != data:
                 raise RunConflictError(f"run input changed: {name}")
         else:
             _write_once(path, data)
     if skill_manifest is not None:
         path = run_dir / "skills.json"
         data = (skill_manifest.to_json() + "\n").encode("utf-8")
-        if path.exists():
-            if path.read_bytes() != data:
+        if path.exists() or path.is_symlink():
+            if read_artifact(run_dir, path) != data:
                 raise RunConflictError("run input changed: skills.json")
         else:
             _write_once(path, data)
@@ -1390,7 +1416,7 @@ def _red_failure_report(run_dir, result, test_id, task):
     path = run_dir / "steps" / str(result.step_id) / "checks/new-test/pytest.json"
     if _relative(run_dir, path) not in result.facts.evidence_refs:
         raise RunConflictError("accepted RED failure evidence is missing")
-    report = PytestReport.model_validate_json(path.read_bytes())
+    report = PytestReport.model_validate_json(read_artifact(run_dir, path))
     matches = [
         phase
         for phase in report.failures
@@ -1446,9 +1472,7 @@ def _refactor_context(repo, run_dir, state, task, secrets):
             "REFACTOR requires verified GREEN evidence for its current tree"
         )
     if not facts.evidence_refs or any(
-        not (run_dir / ref).is_file()
-        or not (run_dir / ref).resolve().is_relative_to(run_dir)
-        for ref in facts.evidence_refs
+        not artifact_exists(run_dir, run_dir / ref) for ref in facts.evidence_refs
     ):
         raise RunConflictError("accepted GREEN evidence is missing")
     test_path = state.test_id.split("::", 1)[0]
@@ -1518,7 +1542,7 @@ def _facts(
         and skills_ok,
         "exit_code": exit_code,
         "tree_after": tree,
-        "changed_files": changed,
+        "changed_files": [redact_text(path, secrets) for path in changed],
         "scope_ok": scope_ok,
         "evidence_refs": refs,
     }
@@ -1576,10 +1600,7 @@ def _write_raw(directory, raw, final, secrets):
     if final is not None:
         files["raw.json"] = final
     for name, data in files.items():
-        for secret in secrets:
-            if secret:
-                data = data.replace(secret.encode("utf-8"), b"[REDACTED]")
-        _write_once(directory / name, data)
+        _write_once(directory / name, redact_bytes(data, secrets))
 
 
 @contextmanager

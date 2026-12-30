@@ -11,6 +11,7 @@ from typing import Self
 from uuid import UUID, uuid4
 
 from badgerloop.domain.models import RunState, StepRequest
+from badgerloop.storage.artifacts import read_artifact
 from badgerloop.storage.receipts import PreparedStep, consume_result, reserve
 from badgerloop.storage.recovery import render_views, resume_state
 
@@ -45,7 +46,9 @@ class StateStore:
         """Read the published state without taking the writer lock."""
         path = self.run_dir / "state.json"
         try:
-            state = RunState.from_json(path.read_text(encoding="utf-8"))
+            state = RunState.from_json(
+                read_artifact(self.run_dir, path).decode("utf-8")
+            )
         except (OSError, ValueError) as error:
             raise RecoveryRequiredError(f"cannot load run state at {path}") from error
         if state.run_id != self.run_id:
