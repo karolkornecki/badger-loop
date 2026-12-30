@@ -33,6 +33,7 @@ _RUN_ARTIFACTS = frozenset(
         "handoff.json",
         "report.md",
         "report.json",
+        "rates.json",
         "final.patch",
         "last-verified.patch",
         "history.jsonl",
