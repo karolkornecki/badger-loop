@@ -272,6 +272,7 @@ class StepRequest(_StepHeader):
     model_alias: Description | None
     round: ReviewRound | None = None
     review_mode: ReviewMode | None = None
+    review_base_tree: GitObjectId | None = None
     task_ref: RelativePath
     diff_ref: RelativePath | None = None
     evidence_refs: list[RelativePath] = Field(default_factory=list)
@@ -288,7 +289,11 @@ class StepRequest(_StepHeader):
                 raise ValueError("review requires round, review_mode, and diff_ref")
             if self.allowed_files:
                 raise ValueError("allowed_files must be empty for review")
-        elif self.round is not None or self.review_mode is not None:
+        elif (
+            self.round is not None
+            or self.review_mode is not None
+            or self.review_base_tree is not None
+        ):
             raise ValueError("round and review_mode must be null outside review")
         if self.phase == "REFACTOR" and self.green_tree is None:
             raise ValueError("green_tree is required for REFACTOR")

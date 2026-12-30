@@ -14,6 +14,7 @@ from badgerloop.config import Config, Task
 from badgerloop.context._files import ContextError
 from badgerloop.context.build import ContextMaterial, build_context
 from badgerloop.context.instructions import InstructionManifest
+from badgerloop.context.review import select_review_mode
 from badgerloop.context.skills import (
     SkillManifest,
     select_refactor_skills,
@@ -781,6 +782,7 @@ def _run_development(
             red = None
             skills = ()
             green_tree = None
+            selection = None
             if state.phase == "RED":
                 material = _red_context(workspace, baseline, task)
                 allowed = task.test_paths
@@ -791,13 +793,13 @@ def _run_development(
                 )
                 allowed = task.production_paths
             elif state.phase in ("ASTRA", "OPUS"):
-                material, evidence_refs = _review_context(
+                material, evidence_refs, selection = _review_context(
                     workspace,
                     run_dir,
                     state,
                     task,
                     secret_values,
-                    compact=decision.compact_context,
+                    delta_enabled=config.review.astra_delta,
                 )
                 allowed = ()
             elif state.phase in ("ASTRA_FIX", "OPUS_FIX"):
@@ -832,7 +834,8 @@ def _run_development(
                 role="reviewer" if review else "coder",
                 model_alias=state.phase.lower() if review else "sol",
                 round=getattr(state.counts, state.phase) + 1 if review else None,
-                review_mode="FULL" if review else None,
+                review_mode=selection.mode if selection else None,
+                review_base_tree=selection.base_tree if selection else None,
                 open_findings=[
                     finding for finding in state.findings.values() if is_open(finding)
                 ]
@@ -845,21 +848,34 @@ def _run_development(
                 green_tree=green_tree,
                 hard_tokens=config.budget.hard_tokens,
                 diff_ref=(
-                    f"steps/{step_id}/full.patch"
-                    if review
+                    f"steps/{step_id}/{selection.mode.lower()}.patch"
+                    if selection
                     else f"steps/{step_id}/green.patch"
                     if green_tree is not None
                     else None
                 ),
             )
-            prompt = build_context(
-                request,
-                task,
-                instructions,
-                material,
-                max_bytes=max_context_bytes,
-                secret_values=secret_values,
-            )
+            try:
+                prompt = build_context(
+                    request,
+                    task,
+                    instructions,
+                    material,
+                    max_bytes=max_context_bytes,
+                    secret_values=secret_values,
+                    compact=decision.compact_context,
+                )
+            except ContextError as error:
+                _write_once(
+                    run_dir / "context-error.log",
+                    redact_text(str(error), secret_values).encode("utf-8"),
+                )
+                reason = (
+                    "CONTEXT_LIMIT" if "byte limit" in str(error) else "CONTEXT_INVALID"
+                )
+                return writer.save(
+                    state.model_copy(update={"status": "FAILED", "stop_reason": reason})
+                )
             decision = forecast(state, config.budget, elapsed_ms=_elapsed_ms(started))
             if not decision.allowed:
                 return writer.save(
@@ -892,9 +908,12 @@ def _run_development(
                     directory / "green.patch", material.green_diff.encode("utf-8")
                 )
             if review:
-                _write_once(
-                    directory / "full.patch", material.full_diff.encode("utf-8")
+                diff = (
+                    material.delta_diff
+                    if selection.mode == "DELTA"
+                    else material.full_diff
                 )
+                _write_once(run_dir / request.diff_ref, diff.encode("utf-8"))
             try:
                 invoke = run_opencode if opus else run_codex
                 agent = invoke(
@@ -979,7 +998,7 @@ def _run_development(
                             tree_after=tree,
                             changed_files=[],
                             scope_ok=True,
-                            review_mode="FULL",
+                            review_mode=request.review_mode,
                         ),
                         usage=agent.usage,
                         elapsed_ms=_elapsed_ms(started),
@@ -1147,7 +1166,7 @@ def _run_development(
         return state
 
 
-def _review_context(repo, run_dir, state, task, secrets, *, compact=False):
+def _review_context(repo, run_dir, state, task, secrets, *, delta_enabled=False):
     history = read_history(state, run_dir / "steps")
     development = [
         result
@@ -1168,43 +1187,60 @@ def _review_context(repo, run_dir, state, task, secrets, *, compact=False):
     red_report = run_dir / "steps" / str(red.step_id) / "checks/new-test/pytest.json"
     if _relative(run_dir, red_report) not in refs:
         raise RunConflictError("accepted RED failure evidence is missing")
-    fields = (
-        {"step_id", "phase", "tree_before", "response", "facts"} if compact else None
+    previous = None
+    if state.phase == "ASTRA" and history[-1].phase == "ASTRA_FIX":
+        previous = next(
+            (result for result in reversed(history) if result.phase == "ASTRA"), None
+        )
+    selection = select_review_mode(
+        repo,
+        task,
+        phase=state.phase,
+        baseline_tree=state.trees["base"],
+        current_tree=state.tree,
+        previous_tree=previous.facts.tree_after if previous else None,
+        delta_enabled=delta_enabled,
     )
     evidence = {
-        "development": [
-            result.model_dump(mode="json", include=fields) for result in development
-        ],
+        "development": [result.model_dump(mode="json") for result in development],
         "red_report": json.loads(read_artifact(run_dir, red_report)),
     }
+    prior_reviews = []
     if state.phase == "OPUS":
-        evidence["prior_reviews"] = [
-            result.model_dump(mode="json", include=fields)
-            for result in history
-            if result.phase in ("ASTRA", "OPUS")
+        prior_reviews = [
+            result for result in history if result.phase in ("ASTRA", "OPUS")
         ]
         evidence["findings"] = {
             key: finding.model_dump(mode="json")
             for key, finding in state.findings.items()
         }
-        refs.extend(
-            f"steps/{result.step_id}/result.json"
-            for result in history
-            if result.phase in ("ASTRA", "OPUS")
+    elif selection.mode == "DELTA":
+        prior_reviews = [previous]
+    if prior_reviews:
+        evidence["prior_reviews"] = [
+            result.model_dump(mode="json") for result in prior_reviews
+        ]
+        refs.extend(f"steps/{result.step_id}/result.json" for result in prior_reviews)
+    diff = build_scoped_patch(
+        repo, selection.base_tree, state.tree, task=task, secret_values=secrets
+    ).decode("utf-8")
+    if selection.mode == "DELTA":
+        material = ContextMaterial(
+            delta_diff=diff, tdd_evidence=json.dumps(evidence, sort_keys=True)
         )
-    return ContextMaterial(
-        full_diff=build_scoped_patch(
-            repo, state.trees["base"], state.tree, task=task, secret_values=secrets
-        ).decode("utf-8"),
-        refactor_diff=build_scoped_patch(
-            repo,
-            state.trees["green"],
-            state.trees["refactor"],
-            task=task,
-            secret_values=secrets,
-        ).decode("utf-8"),
-        tdd_evidence=json.dumps(evidence, sort_keys=True),
-    ), list(dict.fromkeys(refs))
+    else:
+        material = ContextMaterial(
+            full_diff=diff,
+            refactor_diff=build_scoped_patch(
+                repo,
+                state.trees["green"],
+                state.trees["refactor"],
+                task=task,
+                secret_values=secrets,
+            ).decode("utf-8"),
+            tdd_evidence=json.dumps(evidence, sort_keys=True),
+        )
+    return material, list(dict.fromkeys(refs)), selection
 
 
 def _fix_context(repo, run_dir, state, task, secrets):

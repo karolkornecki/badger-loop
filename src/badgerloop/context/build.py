@@ -30,6 +30,7 @@ class ContextMaterial:
     relevant_excerpts: str | None = None
     latest_changes: str | None = None
     full_diff: str | None = None
+    delta_diff: str | None = None
     tdd_evidence: str | None = None
     refactor_diff: str | None = None
     green_diff: str | None = None
@@ -60,6 +61,7 @@ def build_context(
     *,
     max_bytes: int,
     secret_values: Sequence[str] = (),
+    compact: bool = False,
 ) -> PromptBundle:
     """Render the selected phase with stable instructions before variable data."""
     template = TEMPLATES.get(request.phase)
@@ -81,12 +83,17 @@ def build_context(
         + json.dumps(schema, sort_keys=True, ensure_ascii=False)
     )
     prefix = redact_text("\n\n".join(sections) + "\n\n", secret_values)
-    data = redact_data(_request_view(request, task, material), secret_values)
+    data = _request_view(request, task, material)
+    if compact and "tdd_evidence" in data:
+        data["tdd_evidence"] = _compact_evidence(data["tdd_evidence"])
+    data = redact_data(data, secret_values)
     bundle = PromptBundle(
         request.phase,
         template.version,
         prefix,
-        json.dumps(data, sort_keys=True, indent=2),
+        json.dumps(data, sort_keys=True, separators=(",", ":"))
+        if compact
+        else json.dumps(data, sort_keys=True, indent=2),
     )
     size = len(bundle.text.encode("utf-8"))
     if size > max_bytes:
@@ -94,6 +101,26 @@ def build_context(
             f"required context exceeds byte limit ({size} > {max_bytes})"
         )
     return bundle
+
+
+def _compact_evidence(evidence: str) -> str:
+    """Drop receipt bookkeeping while preserving evidence and decisions."""
+    try:
+        data = json.loads(evidence)
+    except ValueError:
+        return evidence
+    if not isinstance(data, dict):
+        return evidence
+    optional = {"schema_version", "run_id", "usage", "elapsed_ms"}
+    for key in ("development", "prior_reviews"):
+        if isinstance(data.get(key), list):
+            data[key] = [
+                {name: value for name, value in item.items() if name not in optional}
+                if isinstance(item, dict)
+                else item
+                for item in data[key]
+            ]
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
 
 def _required(value: str | None, name: str, *, allow_empty: bool = False) -> str:
@@ -145,18 +172,33 @@ def _request_view(request: StepRequest, task: Task, material: ContextMaterial) -
             selected_skills=[f"${name}" for name in names],
         )
     elif request.phase in ("ASTRA", "OPUS"):
-        if request.review_mode != "FULL":
-            raise ContextError("full review context is required")
         data.update(
             review_mode=request.review_mode,
             round=request.round,
-            full_diff=_required(material.full_diff, "full_diff"),
             tdd_evidence=_required(material.tdd_evidence, "tdd_evidence"),
-            refactor_diff=_required(
-                material.refactor_diff, "refactor_diff", allow_empty=True
-            ),
             open_findings=_open_findings(request.open_findings),
         )
+        if request.review_mode == "FULL":
+            data.update(
+                full_diff=_required(material.full_diff, "full_diff"),
+                refactor_diff=_required(
+                    material.refactor_diff, "refactor_diff", allow_empty=True
+                ),
+            )
+        elif (
+            request.phase == "ASTRA"
+            and request.review_mode == "DELTA"
+            and request.round > 1
+            and request.review_base_tree is not None
+        ):
+            data.update(
+                delta_diff=_required(
+                    material.delta_diff, "delta_diff", allow_empty=True
+                ),
+                review_base_tree=request.review_base_tree,
+            )
+        else:
+            raise ContextError("full review context is required")
     elif request.phase in ("ASTRA_FIX", "OPUS_FIX"):
         data.update(
             open_findings=_open_findings(request.open_findings),

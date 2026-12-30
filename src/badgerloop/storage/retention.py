@@ -40,6 +40,7 @@ _RUN_ARTIFACTS = frozenset(
         "metrics.json",
         "cancel.request",
         "runtime-error.log",
+        "context-error.log",
         "skill-error.log",
         "final-evidence-error.log",
     }

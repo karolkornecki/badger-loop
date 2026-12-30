@@ -262,3 +262,52 @@ def test_request_cannot_authorize_paths_outside_the_task(context):
 def test_validate_has_no_agent_prompt(context):
     with pytest.raises(build.ContextError, match="unsupported agent phase: VALIDATE"):
         build_prompt(context, make_request("VALIDATE"), build.ContextMaterial())
+
+
+def test_rl_31_01_compact_prompt_retains_rules_and_disputes(context):
+    request = make_request(
+        "OPUS",
+        open_findings=[
+            finding(
+                "ASTRA-1-1",
+                [
+                    {
+                        "id": "ASTRA-1-1",
+                        "action": "DISPUTED",
+                        "reason": "Counterargument",
+                        "evidence": "Proof",
+                    },
+                ],
+            )
+        ],
+    )
+    material = build.ContextMaterial(
+        full_diff="required full diff",
+        refactor_diff="required refactor diff",
+        tdd_evidence=json.dumps(
+            {
+                "development": [
+                    {
+                        "run_id": "unnecessary metadata",
+                        "usage": {"elapsed_ms": 100},
+                        "phase": "RED",
+                        "response": {"reason": "Required evidence"},
+                        "facts": {"ok": True},
+                    }
+                ],
+                "red_report": {"exit_code": 1},
+            }
+        ),
+    )
+    full = build_prompt(context, request, material)
+    compact = build.build_context(
+        request, *context, material, max_bytes=100000, compact=True
+    )
+    data = json.loads(compact.data_json)
+    assert len(compact.text) < len(full.text)
+    assert compact.stable_prefix == full.stable_prefix
+    assert "unnecessary metadata" not in compact.text
+    assert data["full_diff"] == material.full_diff
+    assert data["refactor_diff"] == material.refactor_diff
+    assert "Counterargument" in compact.text and "Required evidence" in compact.text
+    assert json.loads(data["tdd_evidence"])["red_report"] == {"exit_code": 1}
