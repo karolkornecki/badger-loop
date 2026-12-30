@@ -196,11 +196,12 @@ def _run_workflow(
             "OPUS_FIX": run_fix,
         }[state.phase]
         current = state
+        harness = config.models.for_phase(state.phase).harness
         state = action(
             *args,
             **common,
-            cli_version=opus_version if state.phase == "OPUS" else cli_version,
-            executable=opus_executable if state.phase == "OPUS" else executable,
+            cli_version=versions[harness],
+            executable=opus_executable if harness == "opencode" else executable,
             **(
                 {"review_session_supported": review_session_supported}
                 if state.phase == "OPUS"
@@ -229,7 +230,7 @@ def run_red_green(
     agent_env: Mapping[str, str],
     cli_version: str,
     max_context_bytes: int,
-    executable: str = "codex",
+    executable: str | None = None,
     secret_values: Sequence[str] = (),
     skill_manifest: SkillManifest | None = None,
 ) -> RunState:
@@ -270,7 +271,7 @@ def run_refactor(
     agent_env: Mapping[str, str],
     cli_version: str,
     max_context_bytes: int,
-    executable: str = "codex",
+    executable: str | None = None,
     secret_values: Sequence[str] = (),
     skill_manifest: SkillManifest,
 ) -> RunState:
@@ -311,7 +312,7 @@ def run_astra(
     agent_env: Mapping[str, str],
     cli_version: str,
     max_context_bytes: int,
-    executable: str = "codex",
+    executable: str | None = None,
     secret_values: Sequence[str] = (),
     skill_manifest: SkillManifest,
 ) -> RunState:
@@ -352,7 +353,7 @@ def run_opus(
     agent_env: Mapping[str, str],
     cli_version: str,
     max_context_bytes: int,
-    executable: str = "opencode",
+    executable: str | None = None,
     secret_values: Sequence[str] = (),
     skill_manifest: SkillManifest,
     review_session_supported: bool = False,
@@ -395,7 +396,7 @@ def run_fix(
     agent_env: Mapping[str, str],
     cli_version: str,
     max_context_bytes: int,
-    executable: str = "codex",
+    executable: str | None = None,
     secret_values: Sequence[str] = (),
     skill_manifest: SkillManifest,
 ) -> RunState:
@@ -673,7 +674,7 @@ def _run_development(
     agent_env: Mapping[str, str],
     cli_version: str,
     max_context_bytes: int,
-    executable: str = "codex",
+    executable: str | None = None,
     secret_values: Sequence[str] = (),
     skill_manifest: SkillManifest | None,
     phases: tuple[str, ...],
@@ -696,8 +697,9 @@ def _run_development(
             return state
         if state.pending is not None:
             return writer.save(recovery_required(state, "PREVIOUS_PROCESS_UNCONFIRMED"))
-        opus = state.phase == "OPUS"
-        if opus:
+        harness = config.models.for_phase(state.phase).harness
+        opencode = harness == "opencode"
+        if opencode:
             if cli_version != OPENCODE_VERSION:
                 raise RunConflictError("unsupported OpenCode version")
         elif cli_version.removeprefix("codex-cli ") != SUPPORTED_VERSION:
@@ -760,7 +762,7 @@ def _run_development(
             instructions,
             cli_version,
             skill_manifest,
-            harness="opencode" if opus else "codex",
+            harness=harness,
         )
         baseline_path = baseline.command.stdout_path.parent / "pytest.json"
         baseline_ref = _relative(run_dir, baseline_path)
@@ -912,7 +914,10 @@ def _run_development(
                     )
                 )
             persist_session = (
-                opus and config.review.reuse_sessions and review_session_supported
+                opencode
+                and state.phase == "OPUS"
+                and config.review.reuse_sessions
+                and review_session_supported
             )
             if persist_session:
                 previous = next(
@@ -953,7 +958,7 @@ def _run_development(
                 )
                 _write_once(run_dir / request.diff_ref, diff.encode("utf-8"))
             try:
-                invoke = run_opencode if opus else run_codex
+                invoke = run_opencode if opencode else run_codex
                 agent = invoke(
                     request,
                     config.models,
@@ -967,19 +972,21 @@ def _run_development(
                     remaining_seconds=remaining,
                     output_bytes_per_stream=config.budget.output_bytes_per_stream,
                     cli_version=cli_version,
-                    executable=executable,
+                    executable=executable or harness,
                     cancelled=lambda: (run_dir / "cancel.request").exists(),
-                    **({"persist_session": persist_session} if opus else {}),
+                    **({"persist_session": persist_session} if opencode else {}),
                 )
             except (CodexError, OpenCodeError) as error:
                 usage = None
                 if error.raw is not None:
-                    observe = observed_opencode_usage if opus else observed_codex_usage
+                    observe = (
+                        observed_opencode_usage if opencode else observed_codex_usage
+                    )
                     usage = observe(
                         error.raw,
                         **(
                             {"prior_parts": request.resume_session.part_digests}
-                            if opus and request.resume_session
+                            if opencode and request.resume_session
                             else {}
                         ),
                     )
@@ -1000,7 +1007,7 @@ def _run_development(
                             "CANCEL_REQUESTED"
                             if error.raw is not None and error.raw.reason == "cancelled"
                             else "OPENCODE_FAILED"
-                            if opus
+                            if opencode
                             else "CODEX_FAILED"
                         ),
                         phase=request.phase,
@@ -1019,7 +1026,7 @@ def _run_development(
                 )
                 writer.regenerate_views()
                 return state
-            final = agent.final_text.encode("utf-8") if opus else agent.final_output
+            final = agent.final_text.encode("utf-8") if opencode else agent.final_output
             _write_raw(directory, agent.raw, final, secret_values)
             response = type(agent.response).model_validate(
                 redact_data(agent.response.model_dump(mode="json"), secret_values)
@@ -1035,7 +1042,7 @@ def _run_development(
                         phase=request.phase,
                         secret_values=secret_values,
                     )
-                    session = agent.session if opus else None
+                    session = agent.session if opencode else None
                     if session:
                         require_public_input(session.model_dump_json(), secret_values)
                     result = StepResult(

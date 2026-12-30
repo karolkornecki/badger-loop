@@ -18,18 +18,18 @@ A single run targets exactly one new executable test case.
 
 ```mermaid
 flowchart TD
-    Start[Task + AGENTS.md] --> Red[Codex SOL · RED]
+    Start[Task + AGENTS.md] --> Red[SOL implementer · RED]
     Red --> R{Expected test failure?}
-    R -->|Yes| Green[Codex SOL · GREEN]
+    R -->|Yes| Green[SOL implementer · GREEN]
     Green --> G{Tests pass?}
-    G -->|Yes| Refactor[Codex SOL · REFACTOR]
+    G -->|Yes| Refactor[SOL implementer · REFACTOR]
     Skills[Dedicated refactoring skills] --> Refactor
     Refactor --> V{Validation passes?}
-    V -->|Yes| Astra[Codex Astra · Review]
-    Astra -->|Blocking findings and rounds remain| FixA[Codex SOL · Resolve findings]
+    V -->|Yes| Astra[Astra reviewer · Review]
+    Astra -->|Blocking findings and rounds remain| FixA[SOL implementer · Resolve findings]
     FixA -->|Validate| Astra
-    Astra -->|Approved or third review completed| Opus[OpenCode Opus · Final review]
-    Opus -->|Blocking findings and rounds remain| FixO[Codex SOL · Resolve findings]
+    Astra -->|Approved or third review completed| Opus[Opus final reviewer · Final review]
+    Opus -->|Blocking findings and rounds remain| FixO[SOL implementer · Resolve findings]
     FixO -->|Validate| Opus
     Opus -->|Approved| Final[Independent final validation]
     Final -->|Pass| Human[Ready for human review]
@@ -42,12 +42,12 @@ flowchart TD
 
 | Stage | Harness / model | Responsibility |
 |---|---|---|
-| RED | Codex / SOL | Add one test and demonstrate its expected failure. |
-| GREEN | Codex / SOL | Make the smallest production change that passes the test. |
-| REFACTOR | Codex / SOL | Improve the implementation using dedicated skills, preserving behavior. A justified no-change result is valid. |
-| REVIEW | Codex / Astra | Independently assess the change, with up to three review rounds. |
-| FIX | Codex / SOL | Address each finding or explain, with evidence, why a change is unnecessary. |
-| FINAL REVIEW | OpenCode / Opus | Review the full change and resolve outstanding findings, with up to three review rounds. |
+| RED | Configured implementer (SOL) | Add one test and demonstrate its expected failure. |
+| GREEN | Configured implementer (SOL) | Make the smallest production change that passes the test. |
+| REFACTOR | Configured implementer (SOL) | Improve the implementation using dedicated skills, preserving behavior. A justified no-change result is valid. |
+| REVIEW | Configured reviewer (Astra) | Independently assess the change, with up to three review rounds. |
+| FIX | Configured implementer (SOL) | Address each finding or explain, with evidence, why a change is unnecessary. |
+| FINAL REVIEW | Configured final reviewer (Opus) | Review the full change and resolve outstanding findings, with up to three review rounds. |
 | VALIDATE | BadgerLoop | Run project checks independently and verify the exact reviewed version. |
 
 A successful run uses **5–13 agent sessions**, depending on the number of review rounds. Local validation does not require an additional model session. Failed or interrupted runs may stop earlier.
@@ -125,7 +125,7 @@ badgerloop metrics RUN_ID --json
 badgerloop cancel RUN_ID
 ```
 
-The production profile targets Linux, Python 3.11+, Git and pytest, with the pinned Codex and OpenCode CLIs in an approved local Docker image. Set the model identifiers in the operator configuration environment.
+The production profile targets Linux, Python 3.11+, Git and pytest, with the pinned CLIs in an approved local Docker image. Select Codex or OpenCode independently for the implementer, reviewer and final reviewer, and set their model identifiers in the operator configuration environment.
 
 ## Example task
 

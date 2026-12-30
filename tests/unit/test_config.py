@@ -182,3 +182,33 @@ def test_rl_32_03_unsupported_rules_and_model_parameters_fail_preflight(
     path.write_text(yaml.safe_dump(data))
     with pytest.raises((ValidationError, ValueError), match=message):
         load_config(path, MODEL_ENV | {"SOL_MODEL": "provider/sol"})
+
+
+def test_model_harnesses_can_be_configured_independently(tmp_path):
+    data = yaml.safe_load(CONFIG_FIXTURE.read_text())
+    data["models"] = {
+        "sol": {
+            "harness": "opencode",
+            "id_env": "IMPLEMENTER_MODEL",
+            "agent": "badgerloop-implementer",
+        },
+        "astra": {
+            "harness": "opencode",
+            "id_env": "REVIEWER_MODEL",
+            "agent": "badgerloop-reviewer",
+        },
+        "opus": {"harness": "codex", "id_env": "FINAL_REVIEWER_MODEL"},
+    }
+    path = tmp_path / "badgerloop.yaml"
+    path.write_text(yaml.safe_dump(data))
+    config = load_config(
+        path,
+        {
+            "IMPLEMENTER_MODEL": "provider/implementation",
+            "REVIEWER_MODEL": "provider/review",
+            "FINAL_REVIEWER_MODEL": "final-review",
+        },
+    )
+    assert config.models.sol.model_id == "provider/implementation"
+    assert config.models.astra.model_id == "provider/review"
+    assert config.models.opus.model_id == "final-review"

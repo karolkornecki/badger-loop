@@ -29,10 +29,10 @@ def request(phase):
         if phase == "RED"
         else ["src/email_check.py"],
     }
-    if phase == "ASTRA":
+    if phase in ("ASTRA", "OPUS"):
         values.update(
             role="reviewer",
-            model_alias="astra",
+            model_alias=phase.lower(),
             round=1,
             review_mode="FULL",
             diff_ref="diffs/full.patch",
@@ -173,3 +173,14 @@ def test_model_alias_cannot_select_another_phase_model(tmp_path):
         codex.build_argv(
             wrong, MODELS, tmp_path, tmp_path / "schema.json", tmp_path / "final.json"
         )
+
+
+def test_codex_final_review_uses_read_only_sandbox(tmp_path):
+    models = MODELS.model_copy(
+        update={"opus": ModelTarget(harness="codex", model_id="final-model")}
+    )
+    argv = codex.build_argv(
+        request("OPUS"), models, tmp_path, tmp_path / "schema", tmp_path / "result"
+    )
+    assert argv[argv.index("--model") + 1] == "final-model"
+    assert argv[argv.index("--sandbox") + 1] == "read-only"

@@ -44,14 +44,16 @@ class CodexError(RuntimeError):
 
 
 def _model_id(request: StepRequest, models: ModelTargets) -> str:
-    if request.phase == "ASTRA":
-        alias, target = "astra", models.astra
+    if request.phase in ("ASTRA", "OPUS"):
+        alias, target = request.phase.lower(), models.for_phase(request.phase)
     elif request.phase in _SOL_PHASES:
         alias, target = "sol", models.sol
     else:
         raise CodexError(f"unsupported Codex phase: {request.phase}")
     if request.model_alias != alias or target.harness != "codex":
         raise CodexError(f"{request.phase} requires the configured Codex {alias} model")
+    if request.phase == "OPUS" and request.review_mode != "FULL":
+        raise CodexError("final review requires a full review")
     return target.model_id
 
 
@@ -66,7 +68,7 @@ def build_argv(
 ) -> tuple[str, ...]:
     """Select a fresh session with role-specific sandbox and output paths."""
     model_id = _model_id(request, models)
-    sandbox = "read-only" if request.phase == "ASTRA" else "workspace-write"
+    sandbox = "read-only" if request.phase in ("ASTRA", "OPUS") else "workspace-write"
     return (
         executable,
         "-a",
@@ -112,7 +114,7 @@ def normalize_codex(
 ) -> CodexResult:
     """Validate one completed turn and the separate final-message document."""
     try:
-        if phase != "ASTRA" and phase not in _SOL_PHASES:
+        if phase not in ("ASTRA", "OPUS") and phase not in _SOL_PHASES:
             raise CodexError(f"unsupported Codex phase: {phase}")
         if not raw.ok:
             raise CodexError(

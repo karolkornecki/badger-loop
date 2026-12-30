@@ -63,8 +63,9 @@ def test_rl_27_05_terminal_resume_exit_codes(tmp_path, capsys, status, code):
     assert store.load() == state
 
 
+@pytest.mark.parametrize("harness", [None, "codex", "opencode"])
 def test_rl_27_01_doctor_and_dry_run_plan_without_agent_or_project_changes(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, harness
 ):
     from pathlib import Path
 
@@ -105,6 +106,23 @@ def test_rl_27_01_doctor_and_dry_run_plan_without_agent_or_project_changes(
         ("OPUS_MODEL", "test/opus"),
     ):
         monkeypatch.setenv(name, value)
+    if harness:
+        import yaml
+
+        data = yaml.safe_load(config.read_text())
+        for alias, target in data["models"].items():
+            target["harness"] = harness
+            if harness == "opencode":
+                target["agent"] = (
+                    "badgerloop-implementer"
+                    if alias == "sol"
+                    else "badgerloop-reviewer"
+                )
+                monkeypatch.setenv(target["id_env"], f"test/{alias}")
+            else:
+                target.pop("agent", None)
+                monkeypatch.setenv(target["id_env"], alias)
+        config.write_text(yaml.safe_dump(data))
     monkeypatch.setattr(runtime, "_local_image", lambda *_: "local-image")
     calls = []
 
@@ -133,6 +151,8 @@ def test_rl_27_01_doctor_and_dry_run_plan_without_agent_or_project_changes(
         == 0
     )
     assert json.loads(capsys.readouterr().out)["phases"][-1] == "VALIDATE"
-    assert calls and all(argv[0] in ("codex", "opencode", "/bin/sh") for argv in calls)
+    assert {argv[0] for argv in calls if argv[-1] == "--version"} == (
+        {harness} if harness else {"codex", "opencode"}
+    )
     assert run_git(source, "status", "--porcelain") == before
     assert not (tmp_path / "var").exists()

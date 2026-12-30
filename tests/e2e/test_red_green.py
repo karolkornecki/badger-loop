@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from badgerloop import controller
-from badgerloop.config import load_config, load_task
+from badgerloop.config import ModelTarget, ModelTargets, load_config, load_task
 from badgerloop.context.instructions import collect_instructions
 from badgerloop.context.skills import freeze_skills
 from badgerloop.domain.models import StepRequest, StepResult
@@ -22,10 +22,13 @@ import json, os, sys
 from pathlib import Path
 from uuid import uuid4
 args = sys.argv[1:]
-schema = json.loads(Path(args[args.index('--output-schema') + 1]).read_text())
-phase = {'RedResponse': 'RED', 'GreenResponse': 'GREEN', 'RefactorResponse': 'REFACTOR', 'ReviewResponse': 'ASTRA', 'FixResponse': 'FIX'}[schema['title']]
 prompt = sys.stdin.read()
+requested_phase = prompt.split()[2]
+phase = 'ASTRA' if requested_phase in ('ASTRA', 'OPUS') else 'FIX' if requested_phase.endswith('_FIX') else requested_phase
 mode = os.environ['MODE']
+if 'EXPECTED_MODELS' in os.environ:
+    alias = requested_phase.lower() if phase == 'ASTRA' else 'sol'
+    assert args[args.index('--model') + 1] == json.loads(os.environ['EXPECTED_MODELS'])[alias]
 if phase == 'RED':
     if mode == 'blocked':
         response = {'verdict': 'BLOCKED', 'reason': 'Cannot establish the assertion'}
@@ -65,7 +68,7 @@ elif phase == 'ASTRA':
             response['new'].append({**response['new'][0], 'problem': 'Independent concern'})
     if mode.startswith('matrix-'):
         round_number = data['round']
-        reject = round_number < int(mode.split('-')[1])
+        reject = round_number < int(mode.split('-')[2 if requested_phase == 'OPUS' else 1])
         blockers = [f for f in data['open_findings'] if f['severity'] in ('MAJOR', 'BLOCKER')]
         response = {
             'verdict': 'CHANGES_REQUIRED' if reject else 'APPROVED',
@@ -124,14 +127,29 @@ if mode == 'secret-output':
     print(secret, file=sys.stderr)
     if 'reason' in response:
         response['reason'] = f'Completed with {secret}'
-Path(args[args.index('--output-last-message') + 1]).write_text(json.dumps(response))
-for event in (
-    {'type': 'thread.started', 'thread_id': str(uuid4())},
-    {'type': 'turn.started'},
-    {'type': 'item.completed', 'item': {'id': 'probe', 'type': 'agent_message', 'text': json.dumps(response)}},
-    {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}},
-):
-    print(json.dumps(event), flush=True)
+if '--format' in args:
+    profile = json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])
+    agent = args[args.index('--agent') + 1]
+    permission = profile['agent'][agent]['permission']
+    assert permission['edit'] == ('deny' if phase == 'ASTRA' else 'allow')
+    assert permission['bash'] == ('deny' if phase == 'ASTRA' else 'allow')
+    session = str(uuid4())
+    for kind, part in (
+        ('step_start', {'type': 'step-start'}),
+        ('text', {'type': 'text', 'text': json.dumps(response), 'time': {'start': 1, 'end': 2}}),
+        ('step_finish', {'type': 'step-finish', 'reason': 'stop', 'tokens': {'input': 2, 'output': 1, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}}}),
+    ):
+        print(json.dumps({'type': kind, 'sessionID': session, 'part': part | {'id': str(uuid4()), 'sessionID': session, 'messageID': 'msg_final'}}), flush=True)
+else:
+    assert args[args.index('--sandbox') + 1] == ('read-only' if phase == 'ASTRA' else 'workspace-write')
+    Path(args[args.index('--output-last-message') + 1]).write_text(json.dumps(response))
+    for event in (
+        {'type': 'thread.started', 'thread_id': str(uuid4())},
+        {'type': 'turn.started'},
+        {'type': 'item.completed', 'item': {'id': 'probe', 'type': 'agent_message', 'text': json.dumps(response)}},
+        {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}},
+    ):
+        print(json.dumps(event), flush=True)
 if mode == 'review-usage-error':
     sys.exit(7)
 """
@@ -309,13 +327,15 @@ def project(tmp_path, request):
         max_context_bytes=100_000,
         reuse_sessions=False,
         review_session_supported=False,
+        models=None,
     ):
         if full:
             active_config = config.model_copy(
                 update={
+                    "models": models or config.models,
                     "review": config.review.model_copy(
                         update={"reuse_sessions": reuse_sessions}
-                    )
+                    ),
                 }
             )
             return controller.run_workflow(
@@ -329,12 +349,22 @@ def project(tmp_path, request):
                 staging_root=staging,
                 execute_agent=runner.run,
                 execute_validation=execute_validation,
-                agent_env=env | {"MODE": mode},
+                agent_env=env
+                | {"MODE": mode}
+                | (
+                    {
+                        "EXPECTED_MODELS": json.dumps(
+                            {alias: target.model_id for alias, target in models}
+                        )
+                    }
+                    if models
+                    else {}
+                ),
                 cli_version=SUPPORTED_VERSION,
                 opus_version=OPENCODE_VERSION,
                 max_context_bytes=max_context_bytes,
                 executable=str(helper),
-                opus_executable=str(opus_helper),
+                opus_executable=str(helper if models else opus_helper),
                 secret_values=("dummy-sensitive-value",)
                 if mode == "secret-output"
                 else (),
@@ -1667,3 +1697,53 @@ def test_rl_36_02_compare_actual_offline_run_reports(offline_cli, capsys):
     assert summary["overall"]["compact"]["tokens"]["count"] == 1
     assert summary["overall"]["compact"]["missing"]["cost"] == 1
     assert summary["default_profile"] == "baseline"
+
+
+@pytest.mark.parametrize(
+    "harnesses",
+    [
+        ("codex", "codex", "codex"),
+        ("opencode", "opencode", "opencode"),
+        ("opencode", "codex", "opencode"),
+        ("codex", "opencode", "codex"),
+    ],
+)
+def test_workflow_routes_each_role_to_its_configured_harness(project, harnesses):
+    store, _, _, run = project
+    models = ModelTargets(
+        **{
+            alias: ModelTarget(
+                harness=harness,
+                model_id=f"test/{alias}" if harness == "opencode" else f"test-{alias}",
+                agent=(
+                    "badgerloop-implementer"
+                    if alias == "sol"
+                    else "badgerloop-reviewer"
+                )
+                if harness == "opencode"
+                else None,
+            )
+            for alias, harness in zip(("sol", "astra", "opus"), harnesses, strict=True)
+        }
+    )
+    state = run("matrix-2-2", full=True, models=models)
+    assert state.status == "READY_FOR_HUMAN_REVIEW"
+    report = json.loads((store.run_dir / "report.json").read_text())
+    assert [row["phase"] for row in report["phases"]] == [
+        "RED",
+        "GREEN",
+        "REFACTOR",
+        "ASTRA",
+        "ASTRA_FIX",
+        "ASTRA",
+        "OPUS",
+        "OPUS_FIX",
+        "OPUS",
+        "VALIDATE",
+    ]
+    for row in report["phases"][:-1]:
+        target = models.for_phase(row["phase"])
+        assert (row["harness"], row["model"]) == (target.harness, target.model_id)
+        assert row["usage"]["input_total"] == (
+            2 if target.harness == "opencode" else 10
+        )
