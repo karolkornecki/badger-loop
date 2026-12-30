@@ -469,10 +469,12 @@ def resume_run(store: StateStore) -> RunState:
         if state.status != "RUNNING":
             return state
         try:
-            config = Config.model_validate_json(
-                (store.run_dir / "config.json").read_bytes()
+            config = Config.model_validate(
+                json.loads((store.run_dir / "config.json").read_bytes())
             )
-            task = Task.model_validate_json((store.run_dir / "task.json").read_bytes())
+            task = Task.model_validate(
+                json.loads((store.run_dir / "task.json").read_bytes())
+            )
             metadata = json.loads((store.run_dir / "runtime.json").read_text())
             runtime = _runtime(store, config, metadata)
             if (

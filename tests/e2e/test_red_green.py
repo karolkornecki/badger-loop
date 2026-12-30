@@ -63,6 +63,19 @@ elif phase == 'ASTRA':
         ]}
         if mode == 'review-mixed' and not data['open_findings']:
             response['new'].append({**response['new'][0], 'problem': 'Independent concern'})
+    if mode.startswith('matrix-'):
+        round_number = data['round']
+        reject = round_number < int(mode.split('-')[1])
+        blockers = [f for f in data['open_findings'] if f['severity'] in ('MAJOR', 'BLOCKER')]
+        response = {
+            'verdict': 'CHANGES_REQUIRED' if reject else 'APPROVED',
+            'decisions': [{'id': f['id'], 'action': 'KEEP' if reject else 'CLOSE',
+                           'reason': f'Astra round {round_number} reviewed the contract'} for f in blockers],
+            'new': [],
+        }
+        if reject and not blockers:
+            response['new'].append({'severity': 'MAJOR', 'path': 'src/email_check.py', 'line': 1,
+                'problem': 'Astra improvement required', 'evidence': f'Round {round_number}', 'suggestion': 'Clarify the behavior'})
 elif phase == 'FIX':
     data = json.loads(prompt.split('BEGIN CONTEXT DATA (JSON)\\n')[1].split('\\nEND CONTEXT DATA')[0])
     ids = [f['id'] for f in data['open_findings'] if f['severity'] in ('MAJOR', 'BLOCKER')]
@@ -81,6 +94,15 @@ elif phase == 'FIX':
         response['answers'][0]['action'] = 'FIXED'
     elif mode == 'fix-missing':
         response['answers'].pop()
+    elif mode.startswith('matrix-'):
+        path = Path('src/email_check.py')
+        number = path.read_text().count('# reviewed fix') + 1
+        with path.open('a') as file:
+            file.write(f'# reviewed fix {number}\\n')
+        for answer in response['answers']:
+            answer['action'] = 'FIXED'
+            answer['reason'] = f'Applied clarification {number}'
+            answer['evidence'] = f'Production file change {number}'
 else:
     if mode == 'refactor-blocked':
         response = {'verdict': 'BLOCKED', 'reason': 'Cannot safely simplify', 'evidence': 'GREEN remains available'}
@@ -135,6 +157,18 @@ if reject and not blockers:
     })
     if mode == 'opus-mixed':
         response['new'].append({**response['new'][0], 'problem': 'Independent concern'})
+if mode.startswith('matrix-'):
+    round_number = data['round']
+    reject = round_number < int(mode.split('-')[2])
+    response = {
+        'verdict': 'CHANGES_REQUIRED' if reject else 'APPROVED',
+        'decisions': [{'id': f['id'], 'action': 'KEEP' if reject else 'CLOSE',
+                       'reason': f'Opus round {round_number} independently reviewed the contract'} for f in blockers],
+        'new': [],
+    }
+    if reject and not blockers:
+        response['new'].append({'severity': 'MAJOR', 'path': 'src/email_check.py', 'line': 1,
+            'problem': 'Opus improvement required', 'evidence': f'Round {round_number}', 'suggestion': 'Clarify the behavior'})
 session = str(uuid4())
 for kind, part in (
     ('step_start', {'id': 'start', 'type': 'step-start'}),
@@ -1146,4 +1180,220 @@ def test_cli_run_end_to_end_with_offline_provider_standins(
         main(["resume", data["run_id"], "--runs-dir", raw["runs_dir"], "--json"]) == 0
     )
     assert store.load() == state
+    assert run_git(source, "status", "--porcelain") == b""
+
+
+@pytest.fixture
+def offline_cli(project, monkeypatch, capsys):
+    """Use real CLI orchestration with local stand-ins at the executor boundary."""
+    import subprocess
+
+    import yaml
+
+    from badgerloop import runtime
+    from badgerloop.cli import main
+    from badgerloop.workspace import isolation
+
+    _, source, _, _ = project
+    fixtures = Path(__file__).parents[1] / "fixtures"
+    raw = yaml.safe_load((fixtures / "badgerloop.yaml").read_text())
+    root = source.parent
+    raw.update(
+        repo=str(source),
+        runs_dir=str(root / "cli-runs"),
+        workspace_dir=str(root / "cli-workspaces"),
+    )
+    raw["validation"]["checks"] = []
+    config_path = root / "cli.yaml"
+    config_path.write_text(yaml.safe_dump(raw))
+    for key, value in (
+        ("SOL_MODEL", "test-sol"),
+        ("ASTRA_MODEL", "test-astra"),
+        ("OPUS_MODEL", "test/opus"),
+    ):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(runtime, "_local_image", lambda *_: "offline-test-image")
+    monkeypatch.setattr(isolation, "_local_image", lambda *_: "offline-test-image")
+    monkeypatch.setattr(
+        isolation.IsolatedWorkspace,
+        "run",
+        lambda *_: subprocess.run(["/usr/bin/true"], capture_output=True, check=False),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_probe",
+        lambda image, argv: {
+            "codex": SUPPORTED_VERSION,
+            "opencode": OPENCODE_VERSION,
+        }.get(argv[0], "available"),
+    )
+    monkeypatch.setattr(runtime.DockerRuntime, "stopped", lambda self: True)
+    runner = ProcessRunner()
+    invocations = []
+    mode = "success"
+
+    def execute_agent(self, argv, *, cwd, env, **options):
+        helper = root / ("fake-opencode" if argv[0] == "opencode" else "fake-codex")
+        invocations.append(tuple(argv))
+        return runner.run(
+            [str(helper), *argv[1:]],
+            cwd=cwd,
+            env=env
+            | {"MODE": mode, "PATH": f"{Path(sys.executable).parent}:{os.defpath}"},
+            **options,
+        )
+
+    def execute_validation(self, argv):
+        return runner.run(
+            [sys.executable, *argv[1:]],
+            cwd=self.workspace,
+            env={
+                "PATH": f"{Path(sys.executable).parent}:{os.defpath}",
+                "PYTHONPATH": str(self.workspace),
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            timeout=10,
+            output_bytes_per_stream=100000,
+        )
+
+    monkeypatch.setattr(runtime.DockerRuntime, "execute_agent", execute_agent)
+    monkeypatch.setattr(runtime.DockerRuntime, "execute_validation", execute_validation)
+    runs = Path(raw["runs_dir"])
+
+    def start(selected_mode="success"):
+        nonlocal mode
+        mode = selected_mode
+        return main(
+            [
+                "run",
+                "--config",
+                str(config_path),
+                "--task",
+                str(fixtures / "task.yaml"),
+                "--json",
+            ]
+        )
+
+    def resume(store):
+        return main(["resume", str(store.run_id), "--runs-dir", str(runs), "--json"])
+
+    def read():
+        data = json.loads(capsys.readouterr().out)
+        store = StateStore(runs / data["run_id"])
+        return store, store.load(), data
+
+    return start, resume, read, invocations, runs, source
+
+
+@pytest.mark.parametrize("astra_rounds", [1, 2, 3])
+@pytest.mark.parametrize("opus_rounds", [1, 2, 3])
+def test_rl_28_01_02_03_06_all_review_round_pairs(
+    offline_cli, astra_rounds, opus_rounds
+):
+    start, _, read, invocations, _, source = offline_cli
+    assert start(f"matrix-{astra_rounds}-{opus_rounds}") == 0
+    store, state, data = read()
+    expected_sessions = 1 + 2 * astra_rounds + 2 * opus_rounds
+    assert data["status"] == state.status == "READY_FOR_HUMAN_REVIEW"
+    assert state.counts.sessions == len(invocations) == expected_sessions
+    assert (state.counts.ASTRA, state.counts.OPUS) == (astra_rounds, opus_rounds)
+    phases = [request.phase for request, _ in records(store, state)]
+    assert phases == [
+        "RED",
+        "GREEN",
+        "REFACTOR",
+        *(["ASTRA", "ASTRA_FIX"] * (astra_rounds - 1)),
+        "ASTRA",
+        *(["OPUS", "OPUS_FIX"] * (opus_rounds - 1)),
+        "OPUS",
+        "VALIDATE",
+    ]
+    report = json.loads((store.run_dir / "report.json").read_text())
+    assert report["open_blockers"] == []
+    assert report["tests"]["VALIDATE"]["passed"] == 2
+    assert report["counts"]["sessions"] == expected_sessions
+    workspace = Path(report["workspace"])
+    assert (workspace / "tests/test_email.py").read_text().count(
+        "def test_empty_email"
+    ) == 1
+    assert (workspace / "src/email_check.py").read_text().count(
+        "# reviewed fix"
+    ) == astra_rounds + opus_rounds - 2
+    assert (store.run_dir / "final.patch").is_file()
+    assert run_git(source, "status", "--porcelain") == b""
+
+
+def test_rl_28_04_all_rounds_reject_and_preserve_blockers(offline_cli):
+    start, _, read, invocations, _, source = offline_cli
+    assert start("matrix-4-4") == 2
+    store, state, _ = read()
+    assert state.status == "NEEDS_HUMAN_ATTENTION"
+    assert state.counts.sessions == len(invocations) == 13
+    assert (state.counts.ASTRA, state.counts.OPUS) == (3, 3)
+    report = json.loads((store.run_dir / "report.json").read_text())
+    assert report["open_blockers"]
+    assert report["final_tree"] is None
+    reasons = [
+        decision["reason"]
+        for phase in report["phases"]
+        if phase["phase"] in ("ASTRA", "OPUS")
+        for decision in phase["response"]["decisions"]
+    ]
+    assert len(set(reasons)) == len(reasons) == 5
+    assert not (store.run_dir / "final.patch").exists()
+    assert run_git(source, "status", "--porcelain") == b""
+
+
+def test_rl_28_05_resume_consumes_persisted_sol_result_once(
+    offline_cli, monkeypatch, capsys
+):
+    from badgerloop.storage.state import _LockedWriter
+
+    start, resume, read, invocations, runs, source = offline_cli
+
+    def interrupt(self, path, *, current_tree):
+        assert StepResult.from_json(path.read_text()).phase == "RED"
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_LockedWriter, "consume", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            start()
+    capsys.readouterr()
+    [directory] = list(runs.iterdir())
+    store = StateStore(directory)
+    pending = store.load()
+    assert pending.status == "RUNNING" and pending.phase == "RED"
+    assert pending.counts.sessions == len(invocations) == 1
+    result = store.run_dir / "steps" / str(pending.pending) / "result.json"
+    frozen = result.read_bytes()
+    assert resume(store) == 0
+    _, state, _ = read()
+    assert state.status == "READY_FOR_HUMAN_REVIEW"
+    assert state.counts.sessions == len(invocations) == 5
+    assert state.history.count(pending.pending) == 1
+    assert result.read_bytes() == frozen
+    report = json.loads((store.run_dir / "report.json").read_text())
+    workspace = Path(report["workspace"])
+    assert (workspace / "tests/test_email.py").read_text().count(
+        "def test_empty_email"
+    ) == 1
+    assert run_git(source, "status", "--porcelain") == b""
+
+
+def test_rl_28_failed_green_cli_publishes_diagnostic_report(offline_cli):
+    start, resume, read, invocations, _, source = offline_cli
+    assert start("regression") == 3
+    store, state, data = read()
+    assert data["status"] == state.status == "FAILED"
+    assert state.counts.sessions == len(invocations) == 2
+    report = json.loads((store.run_dir / "report.json").read_text())
+    assert report["status"] == "FAILED"
+    assert [phase["phase"] for phase in report["phases"]] == ["RED", "GREEN"]
+    assert report["tests"]["GREEN"]["passed"] == 1
+    assert report["last_verified_tree"] == state.trees["red"]
+    assert not (store.run_dir / "final.patch").exists()
+    assert resume(store) == 3
+    assert len(invocations) == 2 and store.load() == state
     assert run_git(source, "status", "--porcelain") == b""
