@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from uuid import uuid4
 
 from badgerloop.config import Config, Task
@@ -164,6 +165,7 @@ class DockerRuntime:
     staging: Path
     image: str
     check_cache: CheckCache = field(default_factory=CheckCache, compare=False)
+    snapshot_lock: Lock = field(default_factory=Lock, compare=False)
 
     @property
     def name(self):
@@ -308,8 +310,10 @@ class DockerRuntime:
                     ).hexdigest()
                     for path in sorted(trusted.rglob("*.py"))
                 }
+                with self.snapshot_lock:
+                    tree = snapshot(self.workspace, state.base_commit)
                 key = check_cache_key(
-                    tree=snapshot(self.workspace, state.base_commit),
+                    tree=tree,
                     argv=argv,
                     image=self.image,
                     config=self.config.digest,

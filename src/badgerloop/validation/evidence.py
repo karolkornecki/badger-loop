@@ -146,7 +146,8 @@ def run_required_checks(
     numbered = enumerate(checks, start=1)
     if parallel and len(checks) > 1:
         with ThreadPoolExecutor(max_workers=min(len(checks), 4)) as pool:
-            yield from pool.map(run, numbered)
+            results = list(pool.map(run, numbered))
+        yield from results
     else:
         yield from map(run, numbered)
 
