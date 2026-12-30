@@ -1378,8 +1378,9 @@ def test_rl_28_04_all_rounds_reject_and_preserve_blockers(offline_cli):
     assert run_git(source, "status", "--porcelain") == b""
 
 
+@pytest.mark.parametrize("legacy_config", [False, True])
 def test_rl_28_05_resume_consumes_persisted_sol_result_once(
-    offline_cli, monkeypatch, capsys
+    offline_cli, monkeypatch, capsys, legacy_config
 ):
     from badgerloop.storage.state import _LockedWriter
 
@@ -1401,6 +1402,11 @@ def test_rl_28_05_resume_consumes_persisted_sol_result_once(
     assert pending.counts.sessions == len(invocations) == 1
     result = store.run_dir / "steps" / str(pending.pending) / "result.json"
     frozen = result.read_bytes()
+    if legacy_config:
+        config_path = store.run_dir / "config.json"
+        old = json.loads(config_path.read_text())
+        old["validation"].pop("cache_checks")
+        config_path.write_text(json.dumps(old, separators=(",", ":")) + "\n")
     assert resume(store) == 0
     _, state, _ = read()
     assert state.status == "READY_FOR_HUMAN_REVIEW"
