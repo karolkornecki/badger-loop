@@ -4,7 +4,7 @@
 
 BadgerLoop is a multi-agent, TDD-first development orchestrator designed to turn a single software requirement into a tested, reviewed code change. It coordinates Codex and OpenCode through a deterministic, file-based workflow and leaves the final decision to a human reviewer.
 
-> **Project status:** Early development. The reference prototype's state machine and refactoring skills are implemented and covered by 24 automated tests. The production CLI, live harness integrations, test execution engine, isolation and token accounting are planned for the production release.
+> **Project status:** The production CLI, durable workflow, isolation, validation, accounting and offline adapter contracts are implemented. The locked offline CI suite is available. Full release acceptance awaits approved live provider trials and the human-reviewed optimization pilot.
 
 ## Why BadgerLoop?
 
@@ -98,7 +98,7 @@ uv run --locked pytest
 uv run --locked ruff check .
 ```
 
-The CLI currently displays help. The planned workflow commands are listed below.
+The CLI supports the full offline-verified workflow. See [release verification and the live profile](docs/testing.md#rl-35-release-verification-and-live-profile) for the pinned image and opt-in provider tests.
 
 ### Run the reference prototype tests
 
@@ -110,9 +110,9 @@ python3 -m unittest -v
 
 These tests exercise state transitions, review limits, recovery, Git snapshots, skill selection and refactoring outcomes using simulated model responses. No API credentials are required.
 
-### Planned production CLI
+### Production CLI
 
-The following commands describe the planned BadgerLoop workflow.
+Use the approved isolated image and explicitly configured model IDs to run the BadgerLoop workflow.
 
 ```bash
 badgerloop doctor --config badgerloop.yaml
@@ -125,7 +125,7 @@ badgerloop metrics RUN_ID --json
 badgerloop cancel RUN_ID
 ```
 
-The initial production profile targets Linux, Python 3.11+, Git and pytest, with Codex CLI, OpenCode CLI, an isolated execution environment, and access to the configured models. Model identifiers will be configured explicitly rather than hardcoded.
+The production profile targets Linux, Python 3.11+, Git and pytest, with the pinned Codex and OpenCode CLIs in an approved local Docker image. Set the model identifiers in the operator configuration environment.
 
 ## Example task
 
@@ -150,11 +150,11 @@ The [technical specification](docs/README.md) and [GitHub backlog index](docs/ba
 | Milestone | Scope | Status |
 |---|---|---|
 | Reference prototype | State machine, checkpoints and refactoring helpers | Available, simulated agent responses |
-| Durable controller | Typed contracts, persistent state and recovery | Planned |
-| Verified TDD | Git isolation, test discovery and independent validation | Planned |
-| Multi-harness workflow | Codex and OpenCode adapters, review loops | Planned |
-| CLI and accounting | Reports, cancellation, time and token budgets | Planned |
-| Optimization and release | Context selection, live integration tests and measurement | Planned |
+| Durable controller | Typed contracts, persistent state and recovery | Offline verified |
+| Verified TDD | Git isolation, test discovery and independent validation | Offline verified |
+| Multi-harness workflow | Codex and OpenCode adapters, review loops | Offline verified, live provider trials pending |
+| CLI and accounting | Reports, cancellation, time and token budgets | Offline verified |
+| Optimization and release | Context selection, live integration tests and measurement | Tooling available, live pilot and human decision pending |
 
 ## Contributing
 
@@ -166,4 +166,4 @@ Use simulated harness responses and temporary Git repositories for offline tests
 
 BadgerLoop is designed to provide an auditable development workflow. Passing tests and positive model reviews do not prove that software is free of defects. The production implementation must enforce process isolation and validate changes independently. The final decision remains with the human reviewer.
 
-The prototype has not been validated against live Codex and OpenCode model sessions. Performance and token-saving targets in the specification are hypotheses to be measured during development.
+Live Codex and OpenCode provider compatibility and performance remain pending approved trials. The [paired pilot comparison](docs/performance.md#rl-36-paired-pilot-comparison) keeps the baseline default until a complete pilot preserves correctness and a human selects the optimized profile.
