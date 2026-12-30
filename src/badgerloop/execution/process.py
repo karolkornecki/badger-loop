@@ -19,6 +19,7 @@ class RawRun:
     stderr: bytes
     elapsed_ms: int
     reason: Literal["exited", "timeout", "cancelled", "output_limit"]
+    cached: bool = False
 
     @property
     def ok(self) -> bool:

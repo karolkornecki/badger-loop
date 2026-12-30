@@ -70,6 +70,7 @@ def _local_check_rows(root, history, missing):
                 "command": record.get("argv"),
                 "elapsed_ms": elapsed,
                 "status": record.get("status"),
+                "cached": record.get("cached", False),
                 "evidence_ref": path.relative_to(root).as_posix(),
             }
         )

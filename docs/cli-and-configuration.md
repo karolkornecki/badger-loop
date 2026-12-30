@@ -63,6 +63,7 @@ validation:
   checks:
     - [python3, -m, ruff, check, .]
   parallel: false
+  cache_checks: false
 budget:
   max_sessions: 13
   soft_tokens: 120000
@@ -108,3 +109,5 @@ For the Linux container runtime, provide a locally installed, operator-approved 
 Read commands locate run directories using `--runs-dir PATH`, `BADGERLOOP_RUNS_DIR`, or the configured runs directory. Completed runs remain available for offline report and metrics generation.
 
 The mandatory REFACTOR list must include `badgerloop-preserve-behavior`. The current optional rule is `production_changed`; selected skills are deduplicated in configuration order and recorded in the request, skill check and report. SOL and Astra use Codex without an agent override. Opus uses OpenCode with the `badgerloop-reviewer` agent. Unsupported model fields and selection rules are configuration errors before any session starts.
+
+Optional `validation.parallel` runs independent required checks in isolated read-only containers with separate output directories. `validation.cache_checks` reuses successful required-check evidence within a running controller on matching immutable inputs, and records cache hits explicitly. RED, baseline, pytest evidence and final validation always execute fresh. Enable these experimental options only for deterministic checks.

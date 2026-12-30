@@ -6,9 +6,11 @@ import json
 import os
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from badgerloop.config import Config, Task
 from badgerloop.context.instructions import collect_instructions
@@ -22,6 +24,7 @@ from badgerloop.report import render_report
 from badgerloop.storage.artifacts import read_artifact
 from badgerloop.storage.redaction import redact_bytes, redact_text, require_public_input
 from badgerloop.storage.state import BusyError, StateStore, _publish_file
+from badgerloop.validation.cache import CheckCache, check_cache_key
 from badgerloop.validation.evidence import (
     Baseline,
     CommandEvidence,
@@ -29,6 +32,7 @@ from badgerloop.validation.evidence import (
     run_baseline,
 )
 from badgerloop.workspace._git import run_git
+from badgerloop.workspace.git import snapshot
 from badgerloop.workspace.isolation import (
     IsolationProfile,
     PreflightError,
@@ -159,19 +163,20 @@ class DockerRuntime:
     workspace: Path
     staging: Path
     image: str
+    check_cache: CheckCache = field(default_factory=CheckCache, compare=False)
 
     @property
     def name(self):
         return f"badgerloop-{self.store.run_id}"
 
-    def stopped(self) -> bool:
+    def stopped(self, name=None) -> bool:
         result = subprocess.run(
             [
                 "docker",
                 "ps",
                 "-a",
                 "--filter",
-                f"name=^/{self.name}$",
+                f"name=^/{name}$" if name else f"name=^/{self.name}($|-)",
                 "--format",
                 "{{.Names}}",
             ],
@@ -194,14 +199,16 @@ class DockerRuntime:
         stdin=b"",
         remaining_seconds=None,
         cancelled=None,
+        name=None,
     ):
+        name = name or self.name
         command = [
             "docker",
             "run",
             "--rm",
             "--pull=never",
             "--name",
-            self.name,
+            name,
             f"--network={network}",
             "--read-only",
             "--cap-drop=ALL",
@@ -248,14 +255,14 @@ class DockerRuntime:
                 cancelled=cancelled,
             )
         finally:
-            if not self.stopped():
+            if not self.stopped(name):
                 subprocess.run(
-                    ["docker", "rm", "--force", self.name],
+                    ["docker", "rm", "--force", name],
                     capture_output=True,
                     timeout=15,
                     check=False,
                 )
-                if not self.stopped():
+                if not self.stopped(name):
                     raise PreflightError("cannot confirm isolated process termination")
 
     def execute_agent(self, argv, *, cwd, env, **options) -> RawRun:
@@ -282,6 +289,54 @@ class DockerRuntime:
         )
 
     def execute_validation(self, argv) -> RawRun:
+        if (
+            self.config.validation.cache_checks
+            and not (self.store.run_dir / "cancel.request").exists()
+            and tuple(argv) in self.config.validation.checks
+        ):
+            state = self.store.load()
+            if state.base_commit and state.phase in (
+                "GREEN",
+                "REFACTOR",
+                "ASTRA_FIX",
+                "OPUS_FIX",
+            ):
+                trusted = Path(__file__).resolve().parent
+                sources = {
+                    path.relative_to(trusted).as_posix(): sha256(
+                        path.read_bytes()
+                    ).hexdigest()
+                    for path in sorted(trusted.rglob("*.py"))
+                }
+                key = check_cache_key(
+                    tree=snapshot(self.workspace, state.base_commit),
+                    argv=argv,
+                    image=self.image,
+                    config=self.config.digest,
+                    environment=self.validation_environment,
+                    tool_versions={
+                        "cli": state.cli_versions,
+                        "trusted_sources": sources,
+                    },
+                )
+                return self.check_cache.run(
+                    state.phase, key, lambda: self._execute_validation(argv)
+                )
+        return self._execute_validation(argv)
+
+    @property
+    def validation_environment(self):
+        return {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "PYTHONPATH": f"/trusted:{self.workspace}",
+            "PYTHONSAFEPATH": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        }
+
+    def _execute_validation(self, argv) -> RawRun:
         with TemporaryDirectory(prefix="validation-", dir=self.staging) as directory:
             output = Path(directory)
             arguments = list(argv)
@@ -297,21 +352,14 @@ class DockerRuntime:
             trusted = Path(__file__).resolve().parent
             raw = self._run(
                 arguments,
+                name=f"{self.name}-{uuid4().hex}",
                 readonly=True,
                 network="none",
                 mounts=[
                     (output, "/output", False),
                     (trusted, "/trusted/badgerloop", True),
                 ],
-                env={
-                    "PATH": "/usr/local/bin:/usr/bin:/bin",
-                    "HOME": "/tmp",
-                    "TMPDIR": "/tmp",
-                    "PYTHONPATH": f"/trusted:{self.workspace}",
-                    "PYTHONSAFEPATH": "1",
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-                },
+                env=self.validation_environment,
                 timeout=self.config.budget.step_seconds,
                 output_bytes_per_stream=self.config.budget.output_bytes_per_stream,
                 cancelled=lambda: (self.store.run_dir / "cancel.request").exists(),
@@ -444,6 +492,7 @@ def start_run(
                     store.run_dir / "baseline",
                     runtime.execute_validation,
                     checks=config.validation.checks,
+                    parallel=config.validation.parallel,
                     redact_values=tuple(_credentials().values()),
                 )
                 return _drive(runtime, task, baseline, metadata)
