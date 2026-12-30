@@ -1406,8 +1406,16 @@ def _bind_inputs(
         path = run_dir / name
         data = (value.model_dump_json() + "\n").encode("utf-8")
         if path.exists() or path.is_symlink():
-            if read_artifact(run_dir, path) != data:
-                raise RunConflictError(f"run input changed: {name}")
+            recorded = read_artifact(run_dir, path)
+            if recorded != data:
+                # Configs persisted before cache_checks existed use the same
+                # disabled default and digest. Preserve the frozen file.
+                compatible = (
+                    name == "config.json"
+                    and Config.model_validate(json.loads(recorded)) == config
+                )
+                if not compatible:
+                    raise RunConflictError(f"run input changed: {name}")
         else:
             _write_once(path, data)
     if skill_manifest is not None:

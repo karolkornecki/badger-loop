@@ -61,3 +61,35 @@ python3 -m pytest -q -m "not live"
 ```
 
 The last command requires registration of the live marker. Run live model trials only under the separate configuration. To run the reference prototype tests, use `python3 -m unittest -v` from the prototype directory.
+
+### RL-35 release verification and live profile
+
+The GitHub Actions offline workflow installs the Python dependencies from `uv.lock`, prepares the local Docker isolation image and runs the offline tests, Ruff and the package build. It uses no model credentials. Reproduce it from the project root with Python 3.12.7 and uv 0.13.7:
+
+```bash
+uv sync --locked --python 3.12.7
+docker pull python:3.12-slim
+uv run --locked pytest -q -m 'not live'
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv build
+```
+
+The controlled [email-empty example](../examples/email-empty/) provides a one-test baseline, task, repository instructions and explicitly selectable skills. Build a local Linux image with the pinned Codex 0.180.0 and OpenCode 1.19.6 CLIs. The image build context needs only the Dockerfile, `pyproject.toml`, `uv.lock` and `README.md`.
+
+```bash
+context=$(mktemp -d)
+cp pyproject.toml uv.lock README.md "$context/"
+cp examples/email-empty/Dockerfile "$context/Dockerfile"
+docker build -t badgerloop-live:rl35 "$context"
+```
+
+Before running the live profile, agree on the model IDs, provider access, token and time budgets and maximum sessions. Copy `examples/email-empty/badgerloop.yaml` to an operator-owned configuration file and set the approved limits. Supply provider credentials through the normal environment or approved secret manager. Set `SOL_MODEL`, `ASTRA_MODEL`, `OPUS_MODEL`, `BADGERLOOP_IMAGE` and `BADGERLOOP_LIVE_CONFIG` to the approved values. Then explicitly opt in to one real run:
+
+```bash
+BADGERLOOP_LIVE=1 uv run --locked pytest -q -m live tests/live --basetemp /path/to/private-new-live-evidence
+```
+
+Use a new private evidence directory. The four live checks share one bounded workflow on a temporary Git repository created from the example. They check distinct SOL sessions and skills, Astra and Opus tree preservation and provider usage, and the final reported decision. A stopped run is preserved for diagnosis and missing provider phases fail their corresponding acceptance checks. The source example is never modified. The test marker and explicit `BADGERLOOP_LIVE=1` gate prevent a normal test run from invoking the providers.
+
+Live raw events and final responses remain in the private run's per-step `events.jsonl` and `raw.json` files. They undergo controller redaction. Before adding a sample to `tests/fixtures`, review it for credentials and private text, anonymize session/message/part IDs and paths consistently across the complete stream, and verify it against the pinned adapter. Preserve event order, response schema and usage counters. Record which CLI produced the recording. The checked-in existing fixtures are synthetic until an approved live trial supplies recordings.
