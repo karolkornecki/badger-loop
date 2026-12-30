@@ -133,6 +133,7 @@ class ValidationConfig(_ConfigModel):
     suite: YamlSequence[Text]
     checks: YamlSequence[YamlSequence[Text]] = ()
     parallel: bool
+    cache_checks: bool = False
 
 
 class TokenTargets(_ConfigModel):
@@ -264,9 +265,10 @@ class Task(_ConfigModel):
 
 
 def _document_digest(document: _ConfigModel) -> str:
-    normalized = json.dumps(
-        document.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-    )
+    data = document.model_dump(mode="json")
+    if isinstance(document, Config) and not document.validation.cache_checks:
+        data["validation"].pop("cache_checks")
+    normalized = json.dumps(data, sort_keys=True, separators=(",", ":"))
     return sha256(normalized.encode("utf-8")).hexdigest()
 
 

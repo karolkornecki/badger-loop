@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -68,6 +69,7 @@ class CommandEvidence:
     reason: str
     stdout_path: Path
     stderr_path: Path
+    cached: bool = False
 
     @property
     def ok(self) -> bool:
@@ -126,6 +128,30 @@ def run_command(
     return result
 
 
+def run_required_checks(
+    checks, tree, evidence_dir, execute, *, parallel=False, redact_values=()
+):
+    """Run independent checks with ordered results and separate evidence paths."""
+
+    def run(item):
+        number, check = item
+        return run_command(
+            check,
+            tree,
+            evidence_dir / f"check-{number}",
+            execute,
+            redact_values=redact_values,
+        )
+
+    numbered = enumerate(checks, start=1)
+    if parallel and len(checks) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(checks), 4)) as pool:
+            results = list(pool.map(run, numbered))
+        yield from results
+    else:
+        yield from map(run, numbered)
+
+
 def run_pytest(
     argv: Sequence[str],
     tree: str,
@@ -168,6 +194,7 @@ def run_baseline(
     *,
     checks: Sequence[Sequence[str]] = (),
     redact_values: Sequence[str] = (),
+    parallel: bool = False,
 ) -> Baseline:
     """Run pytest through an executor bound to the approved workspace.
 
@@ -203,18 +230,23 @@ def run_baseline(
         failure = "tree_changed"
     check_results = []
     if failure is None:
-        for number, check in enumerate(checks, start=1):
-            directory = evidence_dir / f"check-{number}"
-            result = run_command(
-                check, tree, directory, execute, redact_values=redact_values
-            )
+        for result in run_required_checks(
+            checks,
+            tree,
+            evidence_dir,
+            execute,
+            parallel=parallel,
+            redact_values=redact_values,
+        ):
             check_results.append(result)
             if snapshot(repo, revision) != tree:
                 failure = "tree_changed"
-                break
-            if not result.ok:
+                if not parallel:
+                    break
+            elif not result.ok and failure is None:
                 failure = "required_check_failed"
-                break
+                if not parallel:
+                    break
     baseline = Baseline(tree, command_evidence, report, failure, tuple(check_results))
     record = {
         "tree": tree,
@@ -246,6 +278,7 @@ def _execute(argv, tree, directory, execute, redact_values) -> CommandEvidence:
         raw.reason,
         stdout_path,
         stderr_path,
+        raw.cached,
     )
 
 

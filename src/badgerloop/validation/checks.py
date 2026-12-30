@@ -15,8 +15,8 @@ from badgerloop.validation.evidence import (
     Baseline,
     PytestEvidence,
     complete_test_reports,
-    run_command,
     run_pytest,
+    run_required_checks,
 )
 from badgerloop.workspace._git import run_git
 from badgerloop.workspace.git import changes, snapshot
@@ -336,6 +336,7 @@ def verify_green(
     execute: Callable[[Sequence[str]], RawRun],
     *,
     checks: Sequence[Sequence[str]] = (),
+    parallel: bool = False,
     secret_values: Sequence[str] = (),
 ) -> GreenGate:
     """Authorize GREEN only for a verified, passing production change."""
@@ -351,6 +352,7 @@ def verify_green(
         execute,
         phase="GREEN",
         checks=checks,
+        parallel=parallel,
         secret_values=secret_values,
     )
 
@@ -368,6 +370,7 @@ def verify_refactor(
     *,
     verdict: Literal["REFACTORED", "NO_CHANGE"],
     checks: Sequence[Sequence[str]] = (),
+    parallel: bool = False,
     secret_values: Sequence[str] = (),
 ) -> RefactorGate:
     """Verify behavior and the claimed change relative to accepted GREEN."""
@@ -384,6 +387,7 @@ def verify_refactor(
         phase="REFACTOR",
         verdict=verdict,
         checks=checks,
+        parallel=parallel,
         secret_values=secret_values,
     )
 
@@ -401,6 +405,7 @@ def verify_fix(
     *,
     phase: FixPhase,
     checks: Sequence[Sequence[str]] = (),
+    parallel: bool = False,
     secret_values: Sequence[str] = (),
 ) -> FixGate:
     """Verify a FIX, including a no-change dispute."""
@@ -416,6 +421,7 @@ def verify_fix(
         execute,
         phase=phase,
         checks=checks,
+        parallel=parallel,
         secret_values=secret_values,
     )
 
@@ -432,6 +438,7 @@ def verify_final(
     execute: Callable[[Sequence[str]], RawRun],
     *,
     checks: Sequence[Sequence[str]] = (),
+    parallel: bool = False,
     secret_values: Sequence[str] = (),
 ) -> FixGate:
     """Run fresh validation against the exact approved tree."""
@@ -447,6 +454,7 @@ def verify_final(
         execute,
         phase="VALIDATE",
         checks=checks,
+        parallel=parallel,
         secret_values=secret_values,
     )
 
@@ -465,6 +473,7 @@ def _verify_regression(
     phase: Literal["GREEN", "REFACTOR", "VALIDATE"] | FixPhase,
     verdict: Literal["REFACTORED", "NO_CHANGE"] | None = None,
     checks: Sequence[Sequence[str]] = (),
+    parallel: bool = False,
     secret_values: Sequence[str] = (),
 ) -> GreenGate | RefactorGate | FixGate:
     tree = snapshot(repo, revision)
@@ -592,16 +601,25 @@ def _verify_regression(
     if not suite_passed:
         return finish("FAILED", "suite_failed")
     passed_tests = suite.report.passed
-    for number, check in enumerate(checks, start=1):
-        name = f"check-{number}"
-        result = run_command(
-            check, tree, evidence_dir / name, execute, redact_values=secret_values
-        )
-        refs.append(f"{name}/command.json")
+    results = run_required_checks(
+        checks,
+        tree,
+        evidence_dir,
+        execute,
+        parallel=parallel,
+        redact_values=secret_values,
+    )
+    failure = None
+    for number, result in enumerate(results, start=1):
+        refs.append(f"check-{number}/command.json")
         if snapshot(repo, revision) != tree:
-            return finish("FAILED", "tree_changed")
-        if not result.ok:
+            failure = "tree_changed"
+        elif not result.ok and failure is None:
             failed_check = tuple(result.argv)
-            return finish("FAILED", "required_check_failed")
+            failure = "required_check_failed"
+        if failure and not parallel:
+            break
+    if failure:
+        return finish("FAILED", failure)
     checks_passed = True
     return finish("PASSED", "all_checks_passed")

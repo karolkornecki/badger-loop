@@ -560,6 +560,7 @@ def _finalize(
         directory / "checks",
         execute_validation,
         checks=config.validation.checks,
+        parallel=config.validation.parallel,
         secret_values=secrets,
     )
     tree = snapshot(workspace, revision)
@@ -1073,6 +1074,7 @@ def _run_development(
                         directory / "checks",
                         execute_validation,
                         checks=config.validation.checks,
+                        parallel=config.validation.parallel,
                         secret_values=secret_values,
                     )
                 elif fix:
@@ -1088,6 +1090,7 @@ def _run_development(
                         execute_validation,
                         phase=request.phase,
                         checks=config.validation.checks,
+                        parallel=config.validation.parallel,
                         secret_values=secret_values,
                     )
                 else:
@@ -1103,6 +1106,7 @@ def _run_development(
                         execute_validation,
                         verdict=response.verdict,
                         checks=config.validation.checks,
+                        parallel=config.validation.parallel,
                         secret_values=secret_values,
                     )
             if request.phase == "REFACTOR":
