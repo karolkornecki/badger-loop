@@ -66,3 +66,44 @@ def test_rl_10_04_skill_manifest_refuses_symlinked_resources(tmp_path, kind):
         skills.freeze_skills([approved], ["preserve-behavior"])
 
     assert "outside the approved root" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("production_changed", "expected"),
+    [
+        (True, ("badgerloop-preserve-behavior", "badgerloop-simplify")),
+        (False, ("badgerloop-preserve-behavior",)),
+    ],
+)
+def test_rl_32_01_02_selection_is_deterministic_and_deduplicated(
+    tmp_path, production_changed, expected
+):
+    from badgerloop.config import OptionalSkill, RefactorConfig
+
+    mandatory = "badgerloop-preserve-behavior"
+    optional = "badgerloop-simplify"
+    write_skill(tmp_path, mandatory)
+    write_skill(tmp_path, optional)
+    manifest = skills.freeze_skills([tmp_path], [mandatory, optional])
+    config = RefactorConfig(
+        mandatory_skills=(mandatory, mandatory),
+        optional_skills=(
+            OptionalSkill(name=mandatory, when="production_changed"),
+            OptionalSkill(name=optional, when="production_changed"),
+            OptionalSkill(name=optional, when="production_changed"),
+        ),
+    )
+    before = manifest.to_json()
+    assert (
+        skills.select_refactor_skills(
+            config, manifest, production_changed=production_changed
+        )
+        == expected
+    )
+    assert (
+        skills.select_refactor_skills(
+            config, manifest, production_changed=production_changed
+        )
+        == expected
+    )
+    assert manifest.to_json() == before

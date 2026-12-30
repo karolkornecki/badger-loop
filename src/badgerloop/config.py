@@ -113,9 +113,19 @@ class OptionalSkill(_ConfigModel):
     when: Literal["production_changed"]
 
 
+PRESERVE_BEHAVIOR_SKILL = "badgerloop-preserve-behavior"
+
+
 class RefactorConfig(_ConfigModel):
     mandatory_skills: YamlSequence[Text]
     optional_skills: YamlSequence[OptionalSkill] = ()
+
+    @field_validator("mandatory_skills")
+    @classmethod
+    def _require_preserve_behavior(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        if PRESERVE_BEHAVIOR_SKILL not in names:
+            raise ValueError(f"mandatory_skills must include {PRESERVE_BEHAVIOR_SKILL}")
+        return names
 
 
 class ValidationConfig(_ConfigModel):
@@ -182,6 +192,24 @@ class _ConfigFile(_ConfigSettings):
 
 class Config(_ConfigSettings):
     models: ModelTargets
+
+    @field_validator("models")
+    @classmethod
+    def _check_model_roles(cls, models: ModelTargets) -> ModelTargets:
+        for alias in ("sol", "astra"):
+            target = getattr(models, alias)
+            if target.harness != "codex" or target.agent is not None:
+                raise ValueError(
+                    f"models.{alias} requires codex and does not support an agent parameter"
+                )
+        if (
+            models.opus.harness != "opencode"
+            or models.opus.agent != "badgerloop-reviewer"
+        ):
+            raise ValueError(
+                "models.opus requires opencode and the badgerloop-reviewer agent"
+            )
+        return models
 
     @field_validator("runs_dir", "workspace_dir")
     @classmethod

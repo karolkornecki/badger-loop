@@ -110,6 +110,7 @@ def render_report(store: StateStore, *, rates: RateSchedule | None = None) -> di
                 model=model.get("model_id"),
                 harness=model.get("harness"),
                 round=request.round,
+                skills=request.skills,
             )
             refs = getattr(result.facts, "evidence_refs", [])
             for ref in refs:
@@ -128,6 +129,7 @@ def render_report(store: StateStore, *, rates: RateSchedule | None = None) -> di
                 model=model.get("model_id"),
                 harness=model.get("harness"),
                 round=request.round,
+                skills=request.skills,
             )
             phases.append(entry)
         tests = {}
@@ -221,6 +223,11 @@ def render_report(store: StateStore, *, rates: RateSchedule | None = None) -> di
                 [
                     f"### {phase['phase']} — {outcome}",
                     f"- Model: {phase.get('model') or 'local controller'}; round: {phase.get('round')}",
+                    *(
+                        [f"- Selected skills: {', '.join(phase['skills'])}"]
+                        if phase.get("skills")
+                        else []
+                    ),
                     *[
                         f"- {field.capitalize()}: {response[field]}"
                         for field in ("reason", "evidence")
